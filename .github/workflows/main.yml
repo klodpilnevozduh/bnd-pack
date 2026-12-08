@@ -74,8 +74,10 @@ jobs:
           - distro: Solus
             image: silkeh/solus:devel
             install: >-
-              pkg-config --modversion json-glib-1.0 &&
-              pkg-config --modversion libarchive
+              eopkg add-repo Polaris
+              https://cdn.getsol.us/repo/polaris/eopkg-index.xml.xz &&
+              eopkg update-repo Polaris &&
+              eopkg install -y libjson-glib-devel libarchive-devel              
 
           - distro: Alpine Linux
             image: alpine:latest
