@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+import argparse
+import configparser
+import copy
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def capture(*command):
+    return subprocess.check_output(command).decode("utf-8").strip()
+
+
+def save(command, path, stdin=None):
+    with path.open("wb") as output:
+        subprocess.run(command, stdin=stdin, stdout=output, check=True)
+
+
+def deb_archive(source, stem, members, work):
+    supported = {stem + suffix for suffix in ("", ".gz", ".xz", ".bz2", ".zst")}
+    choices = [name for name in members if name in supported]
+    if len(choices) != 1:
+        fail(f"В DEB должен быть один архив {stem}")
+    member = choices[0]
+    archive = work / member
+    save(["ar", "p", source, member], archive)
+    if member.endswith(".zst"):
+        plain = work / stem
+        save(["zstd", "-d", "-q", "-c", "--", archive], plain)
+        return plain
+    return archive
+
+
+def read_package(source, work):
+    if source.suffix == ".deb":
+        members = capture("ar", "t", source).splitlines()
+        with tarfile.open(deb_archive(source, "control.tar", members, work)) as archive:
+            control = next((item for item in archive if item.name in ("./control", "control")), None)
+            if control is None or not control.isfile() or control.size > 65536:
+                fail("В DEB отсутствует обычный файл control")
+            fields = {}
+            key = None
+            for line in archive.extractfile(control).read().decode("utf-8").splitlines():
+                if not line:
+                    break
+                if line[0].isspace() and key is not None:
+                    fields[key] += " " + line.strip()
+                elif ":" in line:
+                    key, value = line.split(":", 1)
+                    fields[key] = value.strip()
+        requirements = ", ".join(fields[key] for key in ("Pre-Depends", "Depends") if key in fields)
+        return (fields["Package"], fields["Version"], fields["Architecture"], requirements,
+                deb_archive(source, "data.tar", members, work))
+
+    if source.suffix == ".rpm":
+        name, version, arch = capture("rpm", "-qp", "--qf", "%{NAME}\n%{VERSION}-%{RELEASE}\n%{ARCH}", source).splitlines()
+        requirements = capture("rpm", "-qpR", source)
+        archive = work / "rpm.tar"
+        with source.open("rb") as rpm:
+            save(["rpm2archive", "-n", "-f", "pax", "-"], archive, stdin=rpm)
+        return name, version, arch, requirements, archive
+
+    fail("Поддерживаются файлы .deb и .rpm")
+
+
+def package_path(value):
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts:
+        fail(f"Недопустимый путь в пакете: {value}")
+    return path
+
+
+def extract_payload(archive_path, destination):
+    files, links = {}, {}
+    with tarfile.open(archive_path) as archive:
+        for original in archive:
+            path = package_path(original.name)
+            if not path.parts or path.parts[:3] == ("usr", "lib", ".build-id"):
+                continue
+            if not (original.isfile() or original.isdir() or original.issym() or original.islnk()):
+                fail(f"Неподдерживаемый тип файла: {path}")
+            if path in files or path in links:
+                fail(f"Повторяющийся путь в пакете: {path}")
+            member = copy.copy(original)
+            member.name = str(path)
+            if member.issym() or member.islnk():
+                if member.issym() and member.linkname.startswith("/"):
+                    target = package_path(member.linkname.lstrip("/"))
+                    member.linkname = os.path.relpath(target, path.parent)
+                if member.islnk():
+                    member.linkname = str(package_path(member.linkname))
+                links[path] = member
+            else:
+                files[path] = member
+
+        for path in (*files, *links):
+            if any(parent in links for parent in path.parents):
+                fail(f"Путь проходит через ссылку: {path}")
+        for path, member in links.items():
+            if member.issym():
+                parent = path.parent
+                seen_name = False
+                target = PurePosixPath(member.linkname)
+                if not target.parts:
+                    fail(f"Пустая цель ссылки: {path}")
+                for part in target.parts:
+                    if part == "..":
+                        if seen_name or not parent.parts:
+                            fail(f"Неподдерживаемый переход в ссылке: {path}")
+                        parent = parent.parent
+                    else:
+                        seen_name = True
+            elif package_path(member.linkname) not in files or not files[package_path(member.linkname)].isfile():
+                fail(f"Жёсткая ссылка должна вести к обычному файлу: {path}")
+
+        archive.extractall(destination, members=files.values(), filter="data")
+        for path, member in links.items():
+            output = destination / path
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if member.islnk():
+                os.link(destination / member.linkname, output)
+            else:
+                output.symlink_to(member.linkname)
+    for path in links:
+        resolved = (destination / path).resolve(strict=True)
+        if not resolved.is_relative_to(destination) or not (resolved.is_file() or resolved.is_dir()):
+            fail(f"Неподдерживаемая цель ссылки: {path}")
+
+
+def desktop_entry(payload, desktop):
+    if desktop:
+        path = payload / package_path(desktop.lstrip("/"))
+    else:
+        entries = sorted((payload / "usr/share/applications").glob("*.desktop"))
+        if len(entries) > 1:
+            fail("Найдено несколько ярлыков. Укажи нужный через --desktop")
+        path = entries[0] if entries else None
+    if path is None:
+        return {}
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.optionxform = str
+    parser.read_string(path.read_text(encoding="utf-8"))
+    return parser["Desktop Entry"]
+
+
+def find_entry(payload, command):
+    requested = package_path(command.lstrip("/"))
+    if "/" in command:
+        candidates = [payload / requested]
+    else:
+        candidates = [payload / folder / requested for folder in ("usr/bin", "usr/local/bin", "bin")]
+        candidates += list((payload / "opt").rglob(command))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.relative_to(payload)
+    fail(f"Не найден исполняемый файл {command}. Укажи его через --entry")
+
+
+def find_icon(payload, name):
+    if not name:
+        return None
+    if name.startswith("/"):
+        paths = [payload / package_path(name.lstrip("/"))]
+    else:
+        name = Path(name).name
+        names = {name, *(name + suffix for suffix in (".png", ".svg", ".xpm"))}
+        paths = [p for p in (payload / "usr/share/icons").glob("*/*/apps/*") if p.name in names]
+        paths += [p for p in (payload / "usr/share/pixmaps").glob("*") if p.name in names]
+    paths = [p for p in paths if p.is_file() and p.suffix in (".png", ".svg", ".xpm")]
+
+    def quality(path):
+        size = path.parent.parent.name.partition("x")[0]
+        return path.suffix == ".svg", int(size) if size.isdigit() else 0, str(path)
+
+    return max(paths, key=quality).relative_to(payload) if paths else None
+
+
+STEAM_DEPENDENCIES = [
+    "ca-certificates:core", "curl:core", "dbus:core", "file:core", "lsof:core",
+    "glibc:core", "nss:core", "xdg-user-dirs:core", "xz:cli", "zenity:core",
+    "xdg-utils:core", "xdg-portal:core", "sdl3:core", "sdl3:i686", "glibc:i686",
+    "libstdc++:i686", "udev:i686", "nss:i686", "x11:i686", "xtst:i686",
+    "drm:i686", "opengl:core", "opengl:i686", "vulkan:core", "vulkan:i686",
+    "mesa:drivers", "mesa:drivers-i686", "pulseaudio:i686", "pipewire:i686",
+]
+
+
+def prepare_steam(payload):
+    entry = Path("usr/lib/steam/bin_steam.sh")
+    bootstrap = payload / "usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz"
+    if not bootstrap.is_file() or not (payload / entry).is_file():
+        fail("В DEB Steam не найдены загрузчик и его архив")
+
+    for folder in ("etc/apt", "lib/udev"):
+        shutil.rmtree(payload / folder, ignore_errors=True)
+    for path in ("usr/bin/steamdeps", "usr/lib/steam/bin_steamdeps.py", "usr/share/keyrings/steam.gpg"):
+        (payload / path).unlink(missing_ok=True)
+    return entry
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Конвертирует DEB/RPM приложения в BND")
+    parser.add_argument("input", type=Path)
+    parser.add_argument("output", nargs="?", type=Path)
+    parser.add_argument("--compression", choices=("xz", "zstd", "gzip"), default="xz",
+                        help="сжатие выходного BND (по умолчанию xz)")
+    parser.add_argument("--desktop", help="путь к .desktop внутри исходного пакета")
+    parser.add_argument("--entry", help="путь к исполняемому файлу внутри исходного пакета")
+    deps = parser.add_mutually_exclusive_group()
+    deps.add_argument("--dependency", action="append", help="имя зависимости BND, можно повторять")
+    deps.add_argument("--no-dependencies", action="store_true", help="собрать без системных зависимостей")
+    args = parser.parse_args()
+    source = args.input.resolve(strict=True)
+    profiles = {
+        "localsend": ["localsend:runtime"],
+        "freellmapi-desktop": ["freellmapi:runtime"],
+    }
+
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        name, version, architecture, requirements, archive = read_package(source, work)
+        is_steam = source.suffix == ".deb" and name == "steam-launcher"
+        if is_steam:
+            profiles[name] = STEAM_DEPENDENCIES
+        if (name, version, source.suffix) == ("claude-desktop", "18.35363.2", ".deb"):
+            profiles[name] = [
+                "gtk3:core", "libnotify:core", "nss:core", "xdg-utils:core", "atspi:core",
+                "drm:core", "gbm:core", "xcb:dri3", "libsecret:core", "gio:cli", "glibc:core",
+                "xtst:core", "uuid:core", "pipewire:core", "xdg-portal:core", "xdg-portal:gtk",
+            ]
+        if requirements:
+            print(f"Зависимости исходного пакета:\n{requirements}", file=sys.stderr)
+            if args.no_dependencies:
+                print("--no-dependencies: в BND не записаны зависимости для установки", file=sys.stderr)
+        dependencies = [] if args.no_dependencies else args.dependency or profiles.get(name)
+        if dependencies is None:
+            fail("Укажи зависимости через --dependency или явно выбери --no-dependencies")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._+-]{0,199}", name):
+            fail(f"Некорректный идентификатор: {name}")
+        package_id = name.replace("+", "-")
+        architecture = {"amd64": "x86_64", "arm64": "aarch64"}.get(architecture, architecture)
+        if architecture not in ("all", "noarch") and architecture != os.uname().machine:
+            fail(f"Пакет для {architecture}; текущая система {os.uname().machine}")
+
+        payload = work / "files"
+        payload.mkdir()
+        extract_payload(archive, payload)
+        desktop = desktop_entry(payload, args.desktop)
+        steam_entry = prepare_steam(payload) if is_steam else None
+        if args.entry:
+            entry = find_entry(payload, args.entry)
+        elif steam_entry is not None:
+            entry = find_entry(payload, str(steam_entry))
+        else:
+            argv = shlex.split(desktop.get("Exec", ""))
+            if not argv:
+                fail("Не найден Exec. Укажи исполняемый файл через --entry")
+            if any(arg not in ("%f", "%F", "%u", "%U") for arg in argv[1:]):
+                fail("Exec содержит дополнительные аргументы. Укажи исполняемый файл через --entry")
+            entry = find_entry(payload, argv[0])
+        icon = find_icon(payload, desktop.get("Icon"))
+        manifest = {"id": package_id, "name": desktop.get("Name") or name, "version": version,
+                    "kind": "native", "entry": str(entry), "dependencies": dependencies}
+        if requirements:
+            manifest["source_dependencies"] = requirements
+        if architecture not in ("all", "noarch"):
+            manifest["architecture"] = architecture
+        if icon:
+            manifest["icon"] = str(icon)
+        output = args.output or Path(f"{package_id}-{version.replace(':', '-')}.bnd")
+        (work / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False) + "\n", encoding="utf-8")
+        subprocess.run(["bnd", "build", "--compression", args.compression, work, output], check=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, tarfile.TarError,
+            configparser.Error, subprocess.CalledProcessError) as error:
+        sys.exit(f"bnd-convert: {error}")
