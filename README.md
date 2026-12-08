@@ -2,9 +2,8 @@
 
 BND (Bundle) — прототип формата установочных пакетов для Linux. Автор
 приложения указывает зависимости в манифесте, а BND сопоставляет их с
-пакетами текущего дистрибутива. Приложение устанавливается в пользовательский
-каталог, появляется в меню и использует общие библиотеки системы без
-контейнера.
+пакетами текущего дистрибутива. Приложение устанавливается системно в `/var/lib/bnd`, появляется в общем
+меню приложений и использует общие библиотеки системы без контейнера.
 
 ## Сборка и установка
 
@@ -21,12 +20,11 @@ sudo apt install g++ make pkg-config libjson-glib-dev libarchive-dev xz-utils zs
 
 ```sh
 make
-make install-cli
-make install-converter
+sudo make install
 ```
 
-Команды устанавливаются в `~/.local/bin`. Добавь этот каталог в `PATH`
-или запускай менеджер из папки проекта через `./bnd`. Конвертеру нужен
+Команды устанавливаются в `/usr/local/bin`, помощник — в `/usr/local/libexec`.
+Конвертеру нужен
 Python 3.12 или новее.
 
 Адаптеры установки есть для Fedora, Debian и производных, Arch и
@@ -44,13 +42,12 @@ Python 3.12 или новее.
 ```sh
 ./bnd build example chess.bnd
 ./bnd inspect chess.bnd
-./bnd install chess.bnd
-./bnd run bnd-chess
-./bnd remove bnd-chess
+sudo bnd install chess.bnd
+bnd run bnd-chess
+sudo bnd remove bnd-chess
 ```
 
-Установка зависимостей через системный менеджер может запросить права
-администратора. `bnd remove` удаляет приложение и ярлык. Системные
+Установка и удаление выполняются от root. `bnd remove` удаляет приложение и системный ярлык. Установка выполняется в `/var/lib/bnd`, ярлыки размещаются в `/usr/share/applications`. `bnd run`, `bnd inspect`, `bnd build` и `bnd-convert` работают без root. Команды `bnd install` и `bnd remove` требуют root. Системные
 библиотеки остаются доступны другим приложениям.
 
 ## Формат пакета
@@ -74,12 +71,15 @@ Python 3.12 или новее.
 `native` файл запуска должен быть исполняемым. Для готового бинарника
 можно указать `architecture`, например `x86_64`. Проверь совместимость
 архитектуры и ABI на целевых системах. В прототипе пока нет проверки
-подписей пакетов и автоматического обновления.
+подписей пакетов и системы репозиториев/автоматического обновления.
 
 ## Конвертер DEB и RPM
 
-После `make install-converter` используй `bnd-convert`. Для DEB нужны
-`ar` и, при сжатии Zstandard, `zstd`. Для RPM нужны `rpm` и `rpm2archive`.
+После `make install-converter` используй `bnd-convert`. Для чтения DEB используется встроенный помощник `bnd-archive`, собранный
+с libarchive: внешняя команда `ar` не нужна. RPM payload конвертируется
+через `rpm2cpio` и читается `bnd-archive` через libarchive; `rpm2archive`
+не используется. Для DEB с Zstandard-сжатием data/control archive нужна
+команда `zstd`. Для чтения метаданных RPM нужны `rpm` и `rpm2cpio`.
 Конвертер вызывает `bnd` через `PATH`.
 
 ```sh
@@ -95,3 +95,16 @@ bnd-convert приложение.rpm приложение.bnd --dependency gtk3
 видны в поле `source_dependencies`, а BND устанавливает пакеты из
 `dependencies`. Скрипты установки и удаления исходного пакета
 конвертер не вызывает.
+
+
+## Установка
+
+Установщик собирает BND из исходников и устанавливает `bnd`, `bnd-convert`
+и `bnd-archive` в `/usr/local`. Его нужно запускать именно через `sudo`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/klodpilnevozduh/bnd-pack/main/install.sh | sudo bash
+```
+
+Поддерживаются Debian/Ubuntu, Fedora, Arch Linux, Void Linux, openSUSE,
+Alpine и Solus. Установщик сам ставит системные зависимости сборки.

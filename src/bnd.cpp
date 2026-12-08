@@ -69,12 +69,15 @@ public:
     fs::path path;
 };
 
+// BND packages are installed system-wide. Runtime commands only need read/execute
+// access to this tree; install/remove are guarded by require_root().
 fs::path data_home() {
-    if (const char *xdg = getenv("XDG_DATA_HOME"); xdg && fs::path(xdg).is_absolute())
-        return xdg;
-    if (const char *home = getenv("HOME"); home && *home)
-        return fs::path(home) / ".local/share";
-    fail("не задан HOME");
+    return "/var/lib/bnd";
+}
+
+void require_root(std::string_view action) {
+    if (geteuid() != 0)
+        fail("для команды 'bnd " + std::string(action) + "' требуются права root; используй sudo");
 }
 
 std::string package_id(std::string id) {
@@ -783,7 +786,7 @@ void install_bundle(const fs::path &base, Bundle &bundle, const Manifest &manife
         const bool nix_runtime = install_dependencies(manifest, base, gui);
         fs::rename(payload, destination);
         moved = true;
-        write_launcher(base, destination, base / "applications" / ("bnd-" + manifest.id + ".desktop"), manifest, nix_runtime);
+        write_launcher(base, destination, fs::path("/usr/share/applications") / ("bnd-" + manifest.id + ".desktop"), manifest, nix_runtime);
     } catch (...) {
         std::error_code ignored;
         if (fs::is_symlink(nix_link, ignored)) fs::remove(nix_link, ignored);
@@ -902,6 +905,9 @@ void run(const Strings &args) {
         return;
     }
 
+    if (action == "install" || action == "remove")
+        require_root(action);
+
     const auto base = data_home();
     const auto apps = base / "bnd/apps";
     const auto locks = base / "bnd/locks";
@@ -927,13 +933,15 @@ void run(const Strings &args) {
             if (flock(lock.get(), LOCK_EX | LOCK_NB) != 0) system_fail("пакет занят");
             if (!fs::is_directory(apps / id)) fail("пакет не установлен");
             fs::remove_all(apps / id);
-            fs::remove(base / "applications" / ("bnd-" + id + ".desktop"));
+            fs::remove(fs::path("/usr/share/applications") / ("bnd-" + id + ".desktop"));
             fs::remove(base / "bnd/nix" / id);
             std::cout << "Удалён: " << id << '\n';
         }
         return;
     }
 
+    if (action == "update" || action == "upgrade")
+        fail("команда '" + action + "' пока не реализована: в BND ещё нет системы репозиториев");
     if (action != "install") fail("неизвестная команда: " + action);
     std::string archive, expected_id, expected_version;
     bool gui = false, options = true;

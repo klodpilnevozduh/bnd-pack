@@ -22,9 +22,16 @@ def capture(*command):
     return subprocess.check_output(command).decode("utf-8").strip()
 
 
-def save(command, path, stdin=None):
-    with path.open("wb") as output:
-        subprocess.run(command, stdin=stdin, stdout=output, check=True)
+def archive_helper():
+    candidates = [
+        shutil.which("bnd-archive"),
+        "/usr/local/libexec/bnd-archive",
+        str(Path(__file__).with_name("bnd-archive")),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    fail("Не найден bnd-archive (установи пакет BND вместе с libarchive helper)")
 
 
 def deb_archive(source, stem, members, work):
@@ -34,17 +41,21 @@ def deb_archive(source, stem, members, work):
         fail(f"В DEB должен быть один архив {stem}")
     member = choices[0]
     archive = work / member
-    save(["ar", "p", source, member], archive)
+    subprocess.run([archive_helper(), "deb-extract", str(source), member, str(archive)], check=True)
     if member.endswith(".zst"):
         plain = work / stem
-        save(["zstd", "-d", "-q", "-c", "--", archive], plain)
+        with plain.open("wb") as output:
+            subprocess.run(["zstd", "-d", "-q", "-c", "--", str(archive)],
+                           stdout=output, check=True)
         return plain
     return archive
 
 
 def read_package(source, work):
     if source.suffix == ".deb":
-        members = capture("ar", "t", source).splitlines()
+        members = subprocess.check_output(
+            [archive_helper(), "deb-list", str(source)], text=True
+        ).splitlines()
         with tarfile.open(deb_archive(source, "control.tar", members, work)) as archive:
             control = next((item for item in archive if item.name in ("./control", "control")), None)
             if control is None or not control.isfile() or control.size > 65536:
@@ -66,9 +77,11 @@ def read_package(source, work):
     if source.suffix == ".rpm":
         name, version, arch = capture("rpm", "-qp", "--qf", "%{NAME}\n%{VERSION}-%{RELEASE}\n%{ARCH}", source).splitlines()
         requirements = capture("rpm", "-qpR", source)
+        cpio = work / "rpm.cpio"
         archive = work / "rpm.tar"
-        with source.open("rb") as rpm:
-            save(["rpm2archive", "-n", "-f", "pax", "-"], archive, stdin=rpm)
+        with cpio.open("wb") as payload:
+            subprocess.run(["rpm2cpio", str(source)], stdout=payload, check=True)
+        subprocess.run([archive_helper(), "cpio-to-tar", str(cpio), str(archive)], check=True)
         return name, version, arch, requirements, archive
 
     fail("Поддерживаются файлы .deb и .rpm")
