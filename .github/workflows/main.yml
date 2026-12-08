@@ -73,7 +73,18 @@ jobs:
 
           - distro: Solus
             image: silkeh/solus:devel
-            install: ":"
+            install: >-
+              eopkg update-repo &&
+              eopkg install -y
+              gcc
+              make
+              pkg-config
+              json-glib-devel
+              libarchive-devel
+              python3
+              tar
+              xz
+              zstd
 
           - distro: Alpine Linux
             image: alpine:latest
