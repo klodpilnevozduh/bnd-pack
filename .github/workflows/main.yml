@@ -73,9 +73,7 @@ jobs:
 
           - distro: Solus
             image: silkeh/solus:devel
-            install: >-
-              eopkg update-repo
-              eopkg install -y system.devel
+            install: ":"
 
           - distro: Alpine Linux
             image: alpine:latest
@@ -101,11 +99,12 @@ jobs:
           docker pull "$IMAGE"
 
           docker run --rm \
-            -e DISTRO="$DISTRO" \
-            -e INSTALL="$INSTALL" \
-            -v "$GITHUB_WORKSPACE:/src" \
-            -w /src \
-            "$IMAGE" sh -ec '
+          --entrypoint /bin/sh \
+          -e DISTRO="$DISTRO" \
+          -e INSTALL="$INSTALL" \
+          -v "$GITHUB_WORKSPACE:/src" \
+          -w /src \
+          "$IMAGE" -ec '
               echo "================================"
               echo "Testing: $DISTRO"
               echo "================================"
