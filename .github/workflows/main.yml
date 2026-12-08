@@ -74,7 +74,8 @@ jobs:
           - distro: Solus
             image: silkeh/solus:devel
             install: >-
-              eopkg install -y libjson-glib-devel libarchive-devel  
+              pkg-config --modversion json-glib-1.0 &&
+              pkg-config --modversion libarchive
 
           - distro: Alpine Linux
             image: alpine:latest
