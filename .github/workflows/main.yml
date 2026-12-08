@@ -1,0 +1,150 @@
+
+name: BND Distro Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build on ${{ matrix.distro }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: Fedora
+            image: fedora:latest
+            install: >-
+              dnf install -y gcc-c++ make pkgconf-pkg-config
+              json-glib-devel libarchive-devel python3 tar xz zstd
+
+          - distro: Debian
+            image: debian:stable
+            install: >-
+              apt-get update &&
+              apt-get install -y g++ make pkg-config
+              libjson-glib-dev libarchive-dev python3
+              tar xz-utils zstd
+
+          - distro: Ubuntu
+            image: ubuntu:latest
+            install: >-
+              apt-get update &&
+              DEBIAN_FRONTEND=noninteractive apt-get install -y
+              g++ make pkg-config libjson-glib-dev
+              libarchive-dev python3 tar xz-utils zstd
+
+          - distro: Arch Linux
+            image: archlinux:latest
+            install: >-
+              pacman -Syu --noconfirm --needed
+              base-devel pkgconf json-glib libarchive
+              python tar xz zstd
+
+          - distro: Manjaro
+            image: manjarolinux/base:latest
+            install: >-
+              pacman -Syu --noconfirm --needed
+              base-devel pkgconf json-glib libarchive
+              python tar xz zstd
+
+          - distro: Void Linux
+            image: ghcr.io/void-linux/void-glibc-full:latest
+            install: >-
+              xbps-install -Syu
+              base-devel pkg-config json-glib-devel
+              libarchive-devel python3 tar xz zstd
+
+          - distro: openSUSE Tumbleweed
+            image: opensuse/tumbleweed:latest
+            install: >-
+              zypper --non-interactive refresh &&
+              zypper --non-interactive install
+              gcc-c++ make pkg-config json-glib-devel
+              libarchive-devel python3 tar xz zstd
+
+          - distro: Solus
+            image: silkeh/solus:devel
+            install: >-
+              eopkg install -y system.devel
+              json-glib-devel libarchive-devel python3 tar xz zstd
+
+          - distro: Alpine Linux
+            image: alpine:latest
+            install: >-
+              apk add --no-cache build-base pkgconf
+              json-glib-dev libarchive-dev python3
+              tar xz zstd
+
+          - distro: NixOS
+            image: nixos/nix:latest
+            install: nix
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test distribution
+        env:
+          DISTRO: ${{ matrix.distro }}
+          IMAGE: ${{ matrix.image }}
+          INSTALL: ${{ matrix.install }}
+        run: |
+          docker pull "$IMAGE"
+
+          docker run --rm \
+            -e DISTRO="$DISTRO" \
+            -e INSTALL="$INSTALL" \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            "$IMAGE" sh -ec '
+              echo "================================"
+              echo "Testing: $DISTRO"
+              echo "================================"
+
+              if [ "$DISTRO" = "NixOS" ]; then
+                nix-channel --add https://nixos.org/channels/nixpkgs-unstable nixpkgs
+                nix-channel --update
+
+                nix-shell -p gcc gnumake pkg-config json-glib libarchive python3 gnutar xz zstd \
+                  --run "
+                    make clean
+                    make
+                    mkdir -p /tmp/bnd-test/bin
+                    make install-cli PREFIX=/tmp/bnd-test
+                    make install-converter PREFIX=/tmp/bnd-test
+                    /tmp/bnd-test/bin/bnd --help
+                    /tmp/bnd-test/bin/bnd-convert --help
+                    ./bnd build example /tmp/bnd-test/chess.bnd
+                    ./bnd inspect /tmp/bnd-test/chess.bnd
+                  "
+              else
+                eval "$INSTALL"
+
+                make clean
+                make
+
+                mkdir -p /tmp/bnd-test/bin
+
+                make install-cli PREFIX=/tmp/bnd-test
+                make install-converter PREFIX=/tmp/bnd-test
+
+                /tmp/bnd-test/bin/bnd --help
+                /tmp/bnd-test/bin/bnd-convert --help
+
+                ./bnd build example /tmp/bnd-test/chess.bnd
+                ./bnd inspect /tmp/bnd-test/chess.bnd
+              fi
+
+              echo "================================"
+              echo "SUCCESS: $DISTRO"
+              echo "================================"
+            '
