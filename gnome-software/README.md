@@ -2,16 +2,19 @@
 
 Плагин использует API GNOME Software 51. Для сборки нужны пакеты
 `gnome-software-devel`, `json-glib-devel`, `appstream-devel` и
-`glib2-devel`. Из каталога BND собери CLI и плагин, затем установи их:
+`glib2-devel`. Из каталога BND установи CLI от своего пользователя, затем
+собери и установи плагин:
 
 ```sh
-make
+./install.sh
 make -C gnome-software
 sudo make -C gnome-software install
 gnome-software --quit
 ```
 
 Плагин устанавливается в каталог из `pkg-config --variable=plugindir gnome-software`.
+Он ищет `bnd` в `~/.local/bin`, затем в `PATH`. Для явного пути к команде
+передай `BND_COMMAND=/путь/к/bnd` при сборке плагина.
 Установка самого плагина системная. Приложения из `.bnd` устанавливаются
 для текущего пользователя. На Fedora подтверждение через Polkit нужно,
 когда BND устанавливает недостающие системные зависимости.
@@ -25,7 +28,7 @@ gnome-software --details=bnd-bnd-chess.desktop
 Если приложения ещё нет в списке установленных, открой сам архив:
 
 ```sh
-./bnd build --checksum example chess.bnd
+"$HOME/.local/bin/bnd" build --checksum example chess.bnd
 gnome-software --local-filename "$PWD/chess.bnd"
 ```
 

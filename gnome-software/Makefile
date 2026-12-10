@@ -1,12 +1,11 @@
 CC ?= cc
 PKGS = gnome-software json-glib-1.0 appstream gio-unix-2.0
-PREFIX ?= /usr/local
-BND_COMMAND = $(PREFIX)/libexec/bnd-gnome-software/bnd
+BND_COMMAND ?=
 PLUGIN = libgs_plugin_bnd.so
 PLUGIN_DIR ?= $(shell pkg-config --variable=plugindir gnome-software)
 DATA_HOME ?= $(if $(XDG_DATA_HOME),$(XDG_DATA_HOME),$(HOME)/.local/share)
 
-.PHONY: all check-deps install install-plugin install-helper uninstall mime
+.PHONY: all check-deps install install-plugin uninstall mime
 all: $(PLUGIN)
 
 check-deps:
@@ -18,15 +17,10 @@ check-deps:
 $(PLUGIN): gs-plugin-bnd.c Makefile | check-deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-unused-parameter -fPIC -shared \
 		-DI_KNOW_THE_GNOME_SOFTWARE_API_IS_SUBJECT_TO_CHANGE \
-		'-DBND_COMMAND="$(BND_COMMAND)"' $$(pkg-config --cflags $(PKGS)) \
+		$(if $(BND_COMMAND),'-DBND_COMMAND="$(BND_COMMAND)"') $$(pkg-config --cflags $(PKGS)) \
 		$(LDFLAGS) -o $@ $< $$(pkg-config --libs $(PKGS))
 
-install: install-helper install-plugin
-
-install-helper:
-	$(MAKE) -C .. bnd
-	install -Dm755 ../bnd "$(DESTDIR)$(BND_COMMAND).new"
-	mv -f "$(DESTDIR)$(BND_COMMAND).new" "$(DESTDIR)$(BND_COMMAND)"
+install: install-plugin
 
 install-plugin: $(PLUGIN)
 	install -Dm755 "$(PLUGIN)" "$(DESTDIR)$(PLUGIN_DIR)/$(PLUGIN)"
