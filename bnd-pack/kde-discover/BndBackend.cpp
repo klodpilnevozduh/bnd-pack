@@ -167,7 +167,11 @@ class BndTransaction final : public Transaction
 {
 public:
     BndTransaction(BndResource *app, Role role)
+#ifdef BND_DISCOVER_TRANSACTION_PARENT
+        : Transaction(nullptr, app, role)
+#else
         : Transaction(app, role)
+#endif
     {
         setCancellable(false);
         QTimer::singleShot(0, this, [this, app, role] {
