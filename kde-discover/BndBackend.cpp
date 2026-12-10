@@ -167,7 +167,11 @@ class BndTransaction final : public Transaction
 {
 public:
     BndTransaction(BndResource *app, Role role)
+#ifdef BND_DISCOVER_TRANSACTION_PARENT
+        : Transaction(nullptr, app, role)
+#else
         : Transaction(app, role)
+#endif
     {
         setCancellable(false);
         QTimer::singleShot(0, this, [this, app, role] {
@@ -281,10 +285,12 @@ public:
     {
         return new BndTransaction(static_cast<BndResource *>(app), Transaction::InstallRole);
     }
+
     Transaction *installApplication(AbstractResource *app) override
     {
         return installApplication(app, {});
     }
+
     Transaction *removeApplication(AbstractResource *app) override
     {
         return new BndTransaction(static_cast<BndResource *>(app), Transaction::RemoveRole);
@@ -309,7 +315,7 @@ private:
         connect(process, &QProcess::errorOccurred, stream, [this, stream, process](QProcess::ProcessError error) {
             if (error == QProcess::FailedToStart) {
                 Q_EMIT passiveMessage(process->errorString());
-                stream->deleteLater()
+                stream->deleteLater();
             }
         });
         connect(process, &QProcess::finished, stream, [this, stream, process, path](int code, QProcess::ExitStatus status) {
@@ -320,14 +326,14 @@ private:
             } else {
                 Q_EMIT passiveMessage(processFailure(process, "Unable to read the BND package."));
             }
-            stream->deleteLater()
+            stream->deleteLater();
         });
         process->setStandardInputFile(QProcess::nullDevice());
         QTimer::singleShot(0, stream, [this, stream, process, path] {
             const auto command = findBnd();
             if (command.isEmpty()) {
                 Q_EMIT passiveMessage(trBnd("Install BND in ~/.local/bin or add bnd to PATH."));
-                stream->deleteLater()
+                stream->deleteLater();
                 return;
             }
             process->start(command, {u"inspect"_s, path});
