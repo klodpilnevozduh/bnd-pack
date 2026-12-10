@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-         include:
+        include:
           - { distro: Fedora, image: 'fedora:45', plugin: gnome-software }
           - { distro: Fedora, image: 'fedora:45', plugin: kde-discover }
           - { distro: Debian, image: 'debian:trixie', plugin: gnome-software }
@@ -45,7 +45,7 @@ jobs:
               dnf -y install gcc-c++ make pkgconf-pkg-config json-glib-devel \
                 libarchive-devel binutils tar gzip xz zstd
               if [ "$BND_PLUGIN" = gnome-software ]; then
-                dnf -y install gnome-software-devel appstream-devel glib2-devel dbus-daemon
+                dnf -y install gnome-software-devel gtk4-devel appstream-devel glib2-devel dbus-daemon
               fi
               ;;
             Debian)
@@ -59,31 +59,31 @@ jobs:
                 libarchive-dev binutils tar gzip xz-utils zstd
               if [ "$BND_PLUGIN" = gnome-software ]; then
                 apt-get install -y --no-install-recommends gnome-software gnome-software-dev \
-                  libappstream-dev libglib2.0-dev dbus-daemon
+                  libgtk-4-dev libappstream-dev libglib2.0-dev dbus-daemon
               fi
               ;;
             Arch)
               pacman -Syu --noconfirm --needed gcc make pkgconf json-glib libarchive \
-                binutils tar gzip xz zstd gnome-software appstream glib2-devel dbus
+                binutils tar gzip xz zstd gnome-software gtk4 appstream glib2-devel dbus
               ;;
             Alpine)
               apk add --no-cache build-base pkgconf json-glib-dev libarchive-dev \
-                tar gzip xz zstd gnome-software-dev appstream-dev glib-dev dbus
+                tar gzip xz zstd gnome-software-dev gtk4.0-dev appstream-dev glib-dev dbus
               ;;
             openSUSE)
               zypper --non-interactive --gpg-auto-import-keys refresh
               zypper --non-interactive install --no-recommends gcc-c++ make pkg-config \
                 json-glib-devel libarchive-devel binutils tar gzip xz zstd \
-                gnome-software-devel AppStream-devel glib2-devel dbus-1
+                gnome-software-devel 'pkgconfig(gtk4)' AppStream-devel glib2-devel dbus-1
               ;;
             Void)
               xbps-install -Syu xbps
               xbps-install -Syu
               xbps-install -y gcc make pkg-config json-glib-devel libarchive-devel \
-               binutils tar gzip xz zstd gnome-software-devel AppStream-devel glib-devel dbus
+                binutils tar gzip xz zstd gnome-software-devel gtk4-devel AppStream-devel glib-devel \
+                libxmlb-devel polkit-devel libsoup3-devel dbus
               ;;
           esac
-  
 
           work=$(mktemp -d)
           mkdir -p "$work/source" "$work/sample/files/bin"
@@ -102,7 +102,6 @@ jobs:
 
           case "$BND_PLUGIN" in
             gnome-software)
-              
               cp -R /src/gnome-software "$work/"
               make -C "$work/gnome-software" CFLAGS=-Werror DESTDIR="$work/staged" \
                 TEST_SOURCE=/src/.github/tests/gnome-software.c install test-plugin
@@ -111,7 +110,7 @@ jobs:
                 "$work/staged$plugin_dir/libgs_plugin_bnd.so" "$bundle"
               ;;
             kde-discover)
-            case "$BND_DISTRO" in
+              case "$BND_DISTRO" in
                 Fedora)
                   dnf -y install cmake curl-minimal dnf5-plugins plasma-discover
                   release=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' plasma-discover)
@@ -135,7 +134,7 @@ jobs:
                   ;;
               esac
               sh /src/kde-discover/prepare.sh "$discover_src"
-              backend_dir="$discover_src/libdiscover/backends/BndBackend"  
+              backend_dir="$discover_src/libdiscover/backends/BndBackend"
               cp /src/.github/tests/kde-discover.cpp "$backend_dir/"
               cat >> "$backend_dir/CMakeLists.txt" <<'CMAKE'
           add_executable(bnd-discover-ci kde-discover.cpp)
