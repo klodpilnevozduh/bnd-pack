@@ -85,11 +85,13 @@ jobs:
           cp -R "$1/." "$work/source"
           cd "$work/source"
 
+          xz_command=xz
           if [ "$BND_DISTRO" = NixOS ]; then
             nix-build --option sandbox false --out-link "$work/install"
-            nix-build --option sandbox false --out-link "$work/xz" \
-              --expr 'let pkgs = import <nixpkgs> {}; in pkgs.lib.getBin pkgs.xz'
-            export PATH="$work/xz/bin:$PATH"
+            xz_store=$(nix-build --option sandbox false --out-link "$work/xz" \
+              --expr 'let pkgs = import <nixpkgs> {}; in pkgs.lib.getBin pkgs.xz')
+            xz_command="$xz_store/bin/xz"
+            export PATH="$xz_store/bin:$PATH"
           else
             make install-cli install-converter PREFIX="$work/install"
           fi
@@ -110,8 +112,10 @@ jobs:
 
           bundle="$work/bnd-ci.bnd"
           if grep -qi 'tar\.xz' "$work/converter-help"; then
-            tar -cJf "$work/bnd-ci-1.0.tar.xz" -C "$work/sample/files" bin
-            bnd-convert "$work/bnd-ci-1.0.tar.xz" "$bundle"
+            archive="$work/bnd-ci-1.0.tar"
+            tar -cf "$archive" -C "$work/sample/files" bin
+            "$xz_command" -c -- "$archive" > "$archive.xz"
+            bnd-convert "$archive.xz" "$bundle"
           else
             bnd build "$work/sample" "$bundle"
           fi
