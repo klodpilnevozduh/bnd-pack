@@ -4,28 +4,33 @@ BND_COMMAND ?=
 PLUGIN = libgs_plugin_bnd.so
 PLUGIN_DIR ?= $(shell pkg-config --variable=plugindir gnome-software)
 DATA_HOME ?= $(if $(XDG_DATA_HOME),$(XDG_DATA_HOME),$(HOME)/.local/share)
-
+TEST_SOURCE ?= ../.github/tests/gnome-software.c
+GS_CPPFLAGS = -DI_KNOW_THE_GNOME_SOFTWARE_API_IS_SUBJECT_TO_CHANGE \
+$(shell pkg-config --atleast-version=49 gnome-software || printf '%s' -DBND_GS_LEGACY_API)
 .PHONY: all check-deps install install-plugin uninstall mime
 all: $(PLUGIN)
 
 check-deps:
-	pkg-config --exists --print-errors $(PKGS)
-	@test "$$(pkg-config --modversion gnome-software | cut -d. -f1)" = 51 || { \
-		echo 'This plugin targets GNOME Software 51.' >&2; exit 1; }
-	@test -d "$(PLUGIN_DIR)" || { echo "Plugin directory missing: $(PLUGIN_DIR)" >&2; exit 1; }
+	pkg-config --exists --print-errors 'gnome-software >= 48' $(filter-out gnome-software,$(PKGS))
 
 $(PLUGIN): gs-plugin-bnd.c Makefile | check-deps
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-unused-parameter -fPIC -shared \
-		-DI_KNOW_THE_GNOME_SOFTWARE_API_IS_SUBJECT_TO_CHANGE \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-unused-parameter -Werror=incompatible-pointer-types -fPIC -shared \
+		$(GS_CPPFLAGS) \
 		$(if $(BND_COMMAND),'-DBND_COMMAND="$(BND_COMMAND)"') $$(pkg-config --cflags $(PKGS)) \
 		$(LDFLAGS) -o $@ $< $$(pkg-config --libs $(PKGS))
 
 install: install-plugin
-
+test-plugin: $(TEST_SOURCE) Makefile | check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(GS_CPPFLAGS) \
+		$$(pkg-config --cflags gnome-software gio-2.0 gmodule-2.0) \
+		$(LDFLAGS) -o $@ $< $$(pkg-config --libs gnome-software gio-2.0 gmodule-2.0) \
+		-Wl,-rpath,"$$(pkg-config --variable=gs_private_libdir gnome-software)"
 install-plugin: $(PLUGIN)
+	@test -n "$(PLUGIN_DIR)" || { echo 'Set PLUGIN_DIR to the GNOME Software plugin directory.' >&2; exit 1; }
 	install -Dm755 "$(PLUGIN)" "$(DESTDIR)$(PLUGIN_DIR)/$(PLUGIN)"
 
 uninstall:
+	@test -n "$(PLUGIN_DIR)" || { echo 'Set PLUGIN_DIR to the GNOME Software plugin directory.' >&2; exit 1; }
 	rm -f "$(DESTDIR)$(PLUGIN_DIR)/$(PLUGIN)"
 
 mime:
