@@ -5,12 +5,10 @@
 показывает `rpm -q plasma-discover`. Модуль передаёт чтение, установку,
 запуск и удаление пакетов менеджеру BND.
 
-Из каталога BND собери актуальный менеджер. Установи его в путь, который
-используют оба центра приложений:
+Из каталога BND установи менеджер от своего пользователя:
 
 ```sh
-make
-sudo install -Dm755 ./bnd /usr/local/libexec/bnd-gnome-software/bnd
+./install.sh
 ```
 
 Установи инструменты и зависимости сборки Discover. Для команды
@@ -29,15 +27,16 @@ sudo dnf builddep plasma-discover
 ```sh
 discover_src="$HOME/Downloads/discover-6.8.4"
 discover_build="$discover_src/build-bnd"
-./kde-discover/prepare.sh "$discover_src"
+sh ./kde-discover/prepare.sh "$discover_src"
 cmake -S "$discover_src" -B "$discover_build" -DBUILD_TESTING=OFF -DCMAKE_SKIP_RPATH=ON
 cmake --build "$discover_build" --target bnd-backend --parallel 2
 backend=$(find "$discover_build" -type f -name bnd-backend.so -print -quit)
 test -n "$backend" && sudo install -Dm755 "$backend" "$(qtpaths6 --plugin-dir)/discover/bnd-backend.so"
 ```
 
-Для другого пути к помощнику передай `-DBND_COMMAND=/путь/к/bnd` при
-конфигурации CMake.
+Модуль ищет `bnd` в `~/.local/bin`, затем в `PATH`. Для явного пути к команде
+передай `-DBND_COMMAND=/путь/к/bnd` при конфигурации CMake. В ранее настроенном
+каталоге сборки `-DBND_COMMAND=` возвращает автоматический поиск.
 
 Закрой Discover перед повторным открытием. Зарегистрируй тип `application/x-bnd`,
 чтобы Qt отличал файл BND от обычного tar.xz. Команда также назначает
@@ -46,7 +45,7 @@ Discover обработчиком для двойного щелчка:
 ```sh
 make -C kde-discover mime
 plasma-discover --listbackends
-./bnd build --checksum example chess.bnd
+"$HOME/.local/bin/bnd" build --checksum example chess.bnd
 plasma-discover --local-filename "$PWD/chess.bnd"
 ```
 

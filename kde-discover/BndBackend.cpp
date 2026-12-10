@@ -5,7 +5,6 @@
 #include <Transaction/Transaction.h>
 
 #include <KDesktopFile>
-#include <KConfigGroup>
 #include <QCoreApplication>
 #include <QDate>
 #include <QDir>
@@ -22,14 +21,21 @@
 #include <QTimer>
 #include <utility>
 
-#ifndef BND_COMMAND
-#define BND_COMMAND "/usr/local/libexec/bnd-gnome-software/bnd"
-#endif
-
 using namespace Qt::StringLiterals;
 
 namespace {
-const QString helper = QString::fromUtf8(BND_COMMAND);
+QString findBnd()
+{
+#ifdef BND_COMMAND
+    const QFileInfo command(QString::fromUtf8(BND_COMMAND));
+    return command.isFile() && command.isExecutable() ? command.absoluteFilePath() : QString{};
+#else
+    const QFileInfo local(QDir::home().filePath(u".local/bin/bnd"_s));
+    if (local.isFile() && local.isExecutable())
+        return local.absoluteFilePath();
+    return QStandardPaths::findExecutable(u"bnd"_s);
+#endif
+}
 
 QString dataDir()
 {
@@ -57,15 +63,23 @@ QString trBnd(const char *text)
     return QCoreApplication::translate("BndBackend", text);
 }
 
+QString processFailure(QProcess *process, const char *fallback)
+{
+    const auto diagnostic = QString::fromUtf8(process->readAllStandardError()).trimmed();
+    return diagnostic.isEmpty() ? trBnd(fallback) : diagnostic;
+}
+
 QJsonObject installedManifest(const QString &id)
 {
     if (!validId(id))
         return {};
     QFile file(appDir(id) + u"/.bnd-manifest.json"_s);
     if (file.open(QIODevice::ReadOnly)) {
-        if (file.size() > 65536)
+        constexpr qint64 maxManifestSize = 65536;
+        const auto contents = file.read(maxManifestSize + 1);
+        if (contents.size() > maxManifestSize)
             return {};
-        const auto manifest = QJsonDocument::fromJson(file.readAll()).object();
+        const auto manifest = QJsonDocument::fromJson(contents).object();
         return manifest.value("id"_L1).toString() == id ? manifest : QJsonObject{};
     }
     const auto launcher = dataDir() + u"/applications/"_s + desktopId(id);
@@ -126,11 +140,14 @@ public:
         return u"application-x-executable"_s;
     }
 
-    bool canExecute() const override { return true; }
+    bool canExecute() const override { return !installedManifest(id).isEmpty(); }
     void invokeApplication() const override
     {
-        if (!installedManifest(id).isEmpty())
-            QProcess::startDetached(helper, {u"run"_s, id});
+        if (!canExecute())
+            return;
+        const auto command = findBnd();
+        if (command.isEmpty() || !QProcess::startDetached(command, {u"run"_s, id}))
+            Q_EMIT backend()->passiveMessage(trBnd("Unable to start BND."));
     }
 
     void refresh()
@@ -154,9 +171,15 @@ public:
     {
         setCancellable(false);
         QTimer::singleShot(0, this, [this, app, role] {
+            const auto command = findBnd();
+            if (command.isEmpty()) {
+                Q_EMIT passiveMessage(trBnd("Install BND in ~/.local/bin or add bnd to PATH."));
+                setStatus(DoneWithErrorStatus);
+                return;
+            }
             QStringList args;
             if (role == InstallRole) {
-                if (app->file.isEmpty()) {
+                if (app->file.isEmpty() || app->packageVersion.isEmpty()) {
                     Q_EMIT passiveMessage(trBnd("Open a .bnd file to install this application."));
                     setStatus(DoneWithErrorStatus);
                     return;
@@ -176,8 +199,8 @@ public:
             });
             connect(process, &QProcess::finished, this, [this, app, process](int code, QProcess::ExitStatus status) {
                 if (status != QProcess::NormalExit || code != 0) {
-                    const auto message = QString::fromUtf8(process->readAllStandardError()).trimmed();
-                    Q_EMIT passiveMessage(message.isEmpty() ? trBnd("The BND command failed.") : message);
+                    Q_EMIT passiveMessage(processFailure(process, "The BND command failed."));
+                    app->refresh();
                     setStatus(DoneWithErrorStatus);
                     return;
                 }
@@ -187,7 +210,7 @@ public:
                 setStatus(DoneStatus);
             });
             process->setStandardInputFile(QProcess::nullDevice());
-            process->start(helper, args);
+            process->start(command, args);
         });
     }
 
@@ -204,7 +227,7 @@ public:
     {
     }
 
-    bool isValid() const override { return QFileInfo(helper).isExecutable(); }
+    bool isValid() const override { return !findBnd().isEmpty(); }
     bool hasApplications() const override { return true; }
     QString displayName() const override { return u"BND"_s; }
     AbstractReviewsBackend *reviewsBackend() const override { return nullptr; }
@@ -281,15 +304,24 @@ private:
         });
         connect(process, &QProcess::finished, stream, [this, stream, process, path](int code, QProcess::ExitStatus status) {
             const auto manifest = QJsonDocument::fromJson(process->readAllStandardOutput()).object();
-            if (status == QProcess::NormalExit && code == 0 && validId(manifest.value("id"_L1).toString())) {
+            if (status == QProcess::NormalExit && code == 0 &&
+                validId(manifest.value("id"_L1).toString()) && !manifest.value("version"_L1).toString().isEmpty()) {
                 Q_EMIT stream->resourcesFound({StreamResult(resource(manifest, path))});
             } else {
-                const auto message = QString::fromUtf8(process->readAllStandardError()).trimmed();
-                Q_EMIT passiveMessage(message.isEmpty() ? trBnd("Unable to read the BND package.") : message);
+                Q_EMIT passiveMessage(processFailure(process, "Unable to read the BND package."));
             }
             stream->finish();
         });
-        QTimer::singleShot(0, stream, [process, path] { process->start(helper, {u"inspect"_s, path}); });
+        process->setStandardInputFile(QProcess::nullDevice());
+        QTimer::singleShot(0, stream, [this, stream, process, path] {
+            const auto command = findBnd();
+            if (command.isEmpty()) {
+                Q_EMIT passiveMessage(trBnd("Install BND in ~/.local/bin or add bnd to PATH."));
+                stream->finish();
+                return;
+            }
+            process->start(command, {u"inspect"_s, path});
+        });
         return stream;
     }
 
