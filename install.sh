@@ -8,7 +8,7 @@ fail() {
 
 usage() {
     printf '%s\n' \
-        'Использование: sh ./install.sh [--skip-deps]' \
+        'Использование: ./install.sh [--skip-deps]' \
         'Собирает и устанавливает bnd и bnd-convert из этого каталога.' \
         'По умолчанию команды ставятся в ~/.local/bin, на NixOS — в профиль Nix.' \
         'PREFIX задаёт другой каталог установки вне NixOS.' \
@@ -116,13 +116,23 @@ if [ "$skip_deps" = false ]; then
                 tar gzip xz zstd python3 ;;
         solus)
             install_packages eopkg install -c system.devel
-            install_packages eopkg install libjson-glib-devel libarchive-devel tar gzip xz zstd ;;
+            install_packages eopkg install json-glib-devel libarchive-devel tar gzip xz zstd ;;
     esac
 fi
 
 prefix=${PREFIX:-"$HOME/.local"}
-make -B install-cli install-converter "CXX=$compiler" "PREFIX=$prefix"
 bin_dir=${DESTDIR:-}$prefix/bin
+mkdir -p -- "$bin_dir"
+staging_dir=$(mktemp -d -- "$bin_dir/.bnd-install.XXXXXX")
+trap 'rm -rf -- "$staging_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -- "$staging_dir/bin"
+
+make -B bnd install-converter "CXX=$compiler" \
+    "BND_OUTPUT=$staging_dir/bin/bnd" "PREFIX=$staging_dir" DESTDIR=
+chmod 755 "$staging_dir/bin/bnd"
+mv -f -- "$staging_dir/bin/bnd" "$staging_dir/bin/bnd-convert" "$bin_dir/"
+
 printf 'bnd и bnd-convert установлены в %s\n' "$bin_dir"
 case ":$PATH:" in
     *":$bin_dir:"*) ;;
