@@ -4,6 +4,7 @@
 #include <gio/gdesktopappinfo.h>
 #include <json-glib/json-glib.h>
 #include <string.h>
+
 /* GNOME Software 49 added event callbacks and split the refine flags. */
 #ifdef BND_GS_LEGACY_API
 #define BND_GS_EVENT_PARAMETERS
@@ -460,7 +461,7 @@ operate_async (GsPlugin *plugin, GsAppList *apps, gboolean remove, gboolean skip
 static void
 install_async (GsPlugin *plugin, GsAppList *apps, GsPluginInstallAppsFlags flags,
                GsPluginProgressCallback progress, gpointer progress_data,
-			   BND_GS_EVENT_PARAMETERS
+               BND_GS_EVENT_PARAMETERS
                GsPluginAppNeedsUserActionCallback action, gpointer action_data,
                GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
 {
@@ -471,7 +472,7 @@ install_async (GsPlugin *plugin, GsAppList *apps, GsPluginInstallAppsFlags flags
 static void
 uninstall_async (GsPlugin *plugin, GsAppList *apps, GsPluginUninstallAppsFlags flags,
                  GsPluginProgressCallback progress, gpointer progress_data,
-                 GsPluginEventCallback event, gpointer event_data,
+                 BND_GS_EVENT_PARAMETERS
                  GsPluginAppNeedsUserActionCallback action, gpointer action_data,
                  GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
 {
