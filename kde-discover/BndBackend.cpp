@@ -205,7 +205,11 @@ public:
                     return;
                 }
                 app->refresh();
+#ifdef BND_DISCOVER_LEGACY_FETCHING
+                Q_EMIT app->backend()->allDataChanged({});
+#else
                 Q_EMIT app->backend()->contentsChanged();
+#endif
                 setProgress(100);
                 setStatus(DoneStatus);
             });
@@ -233,6 +237,9 @@ public:
     AbstractReviewsBackend *reviewsBackend() const override { return nullptr; }
     AbstractBackendUpdater *backendUpdater() const override { return updater; }
     int updatesCount() const override { return 0; }
+#ifdef BND_DISCOVER_LEGACY_FETCHING
+    bool isFetching() const override { return false; }
+#endif
     int fetchingUpdatesProgress() const override { return 100; }
     void checkForUpdates() override {}
 
@@ -274,7 +281,10 @@ public:
     {
         return new BndTransaction(static_cast<BndResource *>(app), Transaction::InstallRole);
     }
-
+    Transaction *installApplication(AbstractResource *app) override
+    {
+        return installApplication(app, {});
+    }
     Transaction *removeApplication(AbstractResource *app) override
     {
         return new BndTransaction(static_cast<BndResource *>(app), Transaction::RemoveRole);
@@ -299,7 +309,7 @@ private:
         connect(process, &QProcess::errorOccurred, stream, [this, stream, process](QProcess::ProcessError error) {
             if (error == QProcess::FailedToStart) {
                 Q_EMIT passiveMessage(process->errorString());
-                stream->finish();
+                stream->deleteLater()
             }
         });
         connect(process, &QProcess::finished, stream, [this, stream, process, path](int code, QProcess::ExitStatus status) {
@@ -310,14 +320,14 @@ private:
             } else {
                 Q_EMIT passiveMessage(processFailure(process, "Unable to read the BND package."));
             }
-            stream->finish();
+            stream->deleteLater()
         });
         process->setStandardInputFile(QProcess::nullDevice());
         QTimer::singleShot(0, stream, [this, stream, process, path] {
             const auto command = findBnd();
             if (command.isEmpty()) {
                 Q_EMIT passiveMessage(trBnd("Install BND in ~/.local/bin or add bnd to PATH."));
-                stream->finish();
+                stream->deleteLater()
                 return;
             }
             process->start(command, {u"inspect"_s, path});
