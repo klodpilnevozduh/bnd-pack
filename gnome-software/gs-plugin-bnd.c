@@ -4,6 +4,12 @@
 #include <gio/gdesktopappinfo.h>
 #include <json-glib/json-glib.h>
 #include <string.h>
+/* GNOME Software 49 added event callbacks and split the refine flags. */
+#ifdef BND_GS_LEGACY_API
+#define BND_GS_EVENT_PARAMETERS
+#else
+#define BND_GS_EVENT_PARAMETERS GsPluginEventCallback event_callback, gpointer event_data,
+#endif
 
 typedef struct {
 	GsPlugin parent;
@@ -183,8 +189,10 @@ installed_app_for_id (GsPlugin *plugin, const gchar *desktop_id)
 
 static void
 refine_async (GsPlugin *plugin, GsAppList *list, GsPluginRefineFlags flags,
-              GsPluginRefineRequireFlags require_flags, GsPluginEventCallback event,
-              gpointer event_data, GCancellable *cancellable,
+#ifndef BND_GS_LEGACY_API
+              GsPluginRefineRequireFlags require_flags,
+#endif
+              BND_GS_EVENT_PARAMETERS GCancellable *cancellable,
               GAsyncReadyCallback callback, gpointer user_data)
 {
 	g_autoptr(GTask) task = g_task_new (plugin, cancellable, callback, user_data);
@@ -209,7 +217,7 @@ refine_async (GsPlugin *plugin, GsAppList *list, GsPluginRefineFlags flags,
 
 static void
 list_apps_async (GsPlugin *plugin, GsAppQuery *query, GsPluginListAppsFlags flags,
-                 GsPluginEventCallback event, gpointer event_data,
+                 BND_GS_EVENT_PARAMETERS
                  GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
 {
 	g_autoptr(GTask) task = g_task_new (plugin, cancellable, callback, user_data);
@@ -304,7 +312,7 @@ inspect_done (GObject *object, GAsyncResult *result, gpointer user_data)
 
 static void
 file_to_app_async (GsPlugin *plugin, GFile *file, GsPluginFileToAppFlags flags,
-                   GsPluginEventCallback event_callback, gpointer event_data,
+                   BND_GS_EVENT_PARAMETERS
                    GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
 {
 	g_autoptr(GTask) task = g_task_new (plugin, cancellable, callback, user_data);
@@ -452,7 +460,7 @@ operate_async (GsPlugin *plugin, GsAppList *apps, gboolean remove, gboolean skip
 static void
 install_async (GsPlugin *plugin, GsAppList *apps, GsPluginInstallAppsFlags flags,
                GsPluginProgressCallback progress, gpointer progress_data,
-               GsPluginEventCallback event, gpointer event_data,
+			   BND_GS_EVENT_PARAMETERS
                GsPluginAppNeedsUserActionCallback action, gpointer action_data,
                GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
 {
