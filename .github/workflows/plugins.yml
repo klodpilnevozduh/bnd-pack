@@ -1,0 +1,96 @@
+name: BND plugin CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.plugin }} on Fedora 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [gnome-software, kde-discover]
+
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build and test plugin
+        env:
+          BND_PLUGIN: ${{ matrix.plugin }}
+        run: |
+          docker run --rm -i --env BND_PLUGIN \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --entrypoint /bin/bash fedora:45 -s <<'CI'
+          set -euo pipefail
+          dnf -y install gcc-c++ make pkgconf-pkg-config json-glib-devel \
+            libarchive-devel binutils tar gzip xz zstd
+
+          work=$(mktemp -d)
+          mkdir -p "$work/source" "$work/sample/files/bin"
+          cp -R /src/Makefile /src/install.sh /src/src /src/tools "$work/source/"
+          export HOME="$work/home" XDG_DATA_HOME="$work/data"
+          sh "$work/source/install.sh" --skip-deps
+          test -x "$HOME/.local/bin/bnd-convert"
+
+          printf '%s\n' '#!/bin/sh' 'echo BND plugin CI OK' > "$work/sample/files/bin/bnd-ci"
+          chmod +x "$work/sample/files/bin/bnd-ci"
+          cat > "$work/sample/manifest.json" <<'MANIFEST'
+          {"id":"bnd-ci","name":"BND Plugin CI","version":"1.0","kind":"native","entry":"bin/bnd-ci","dependencies":[]}
+          MANIFEST
+          bundle="$work/sample package.BND"
+          "$HOME/.local/bin/bnd" build --checksum "$work/sample" "$bundle"
+
+          case "$BND_PLUGIN" in
+            gnome-software)
+              dnf -y install gnome-software-devel appstream-devel glib2-devel dbus-daemon
+              cp -R /src/gnome-software "$work/"
+              make -C "$work/gnome-software" CFLAGS=-Werror DESTDIR="$work/staged" install
+              plugin_dir=$(pkg-config --variable=plugindir gnome-software)
+              plugin_libdir=$(pkg-config --variable=gs_private_libdir gnome-software)
+              cc -Wall -Wextra -Werror -DI_KNOW_THE_GNOME_SOFTWARE_API_IS_SUBJECT_TO_CHANGE \
+                /src/.github/tests/gnome-software.c -o "$work/test-gnome" \
+                $(pkg-config --cflags --libs gnome-software gio-2.0 gmodule-2.0) \
+                -Wl,-rpath,"$plugin_libdir"
+              G_DEBUG=fatal-criticals timeout 30s dbus-run-session -- "$work/test-gnome" \
+                "$work/staged$plugin_dir/libgs_plugin_bnd.so" "$bundle"
+              ;;
+            kde-discover)
+              dnf -y install cmake curl-minimal dnf5-plugins plasma-discover
+              release=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' plasma-discover)
+              version=$(rpm -q --qf '%{VERSION}' plasma-discover)
+              dnf -y builddep "$release"
+              curl -fsSL --retry 3 -o "$work/discover.tar.xz" \
+                "https://download.kde.org/stable/plasma/$version/discover-$version.tar.xz"
+              mkdir "$work/discover"
+              tar -xf "$work/discover.tar.xz" --strip-components=1 -C "$work/discover"
+              sh /src/kde-discover/prepare.sh "$work/discover"
+              backend_dir="$work/discover/libdiscover/backends/BndBackend"
+              cp /src/.github/tests/kde-discover.cpp "$backend_dir/"
+              cat >> "$backend_dir/CMakeLists.txt" <<'CMAKE'
+          add_executable(bnd-discover-ci kde-discover.cpp)
+          target_link_libraries(bnd-discover-ci PRIVATE Discover::Common Qt::Gui)
+          CMAKE
+              cmake -S "$work/discover" -B "$work/build" -DBUILD_TESTING=OFF -DCMAKE_SKIP_RPATH=ON
+              cmake --build "$work/build" --target bnd-backend bnd-discover-ci --parallel 2
+              backend=$(find "$work/build" -type f -name bnd-backend.so -print -quit)
+              test_program=$(find "$work/build" -type f -name bnd-discover-ci -print -quit)
+              test -n "$backend"
+              test -n "$test_program"
+              install -Dm755 "$backend" "$work/qt-plugins/discover/bnd-backend.so"
+              lib=$(rpm -ql plasma-discover-libs | grep '/libDiscoverCommon\.so$')
+              export LD_LIBRARY_PATH="$(dirname "$lib")" QT_PLUGIN_PATH="$work/qt-plugins"
+              export QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR="$work/runtime"
+              install -dm700 "$XDG_RUNTIME_DIR"
+              timeout 30s "$test_program" "$bundle"
+              ;;
+          esac
+          CI
