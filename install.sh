@@ -8,7 +8,7 @@ fail() {
 
 usage() {
     printf '%s\n' \
-        'Использование: ./install.sh [--skip-deps]' \
+        'Использование: sh ./install.sh [--skip-deps]' \
         'Собирает и устанавливает bnd и bnd-convert из этого каталога.' \
         'По умолчанию команды ставятся в ~/.local/bin, на NixOS — в профиль Nix.' \
         'PREFIX задаёт другой каталог установки вне NixOS.' \
@@ -116,7 +116,7 @@ if [ "$skip_deps" = false ]; then
                 tar gzip xz zstd python3 ;;
         solus)
             install_packages eopkg install -c system.devel
-            install_packages eopkg install json-glib-devel libarchive-devel tar gzip xz zstd ;;
+            install_packages eopkg install libjson-glib-devel libarchive-devel tar gzip xz zstd ;;
     esac
 fi
 
