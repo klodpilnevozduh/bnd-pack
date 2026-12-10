@@ -6,17 +6,20 @@ pkgs.stdenv.mkDerivation {
 
   src = pkgs.lib.fileset.toSource {
     root = ./.;
-    fileset = pkgs.lib.fileset.unions [ ./src ./Makefile ];
+    fileset = pkgs.lib.fileset.unions [ ./src ./Makefile ./tools/bnd-convert ];
   };
 
   nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
-  buildInputs = with pkgs; [ json-glib libarchive ];
+  buildInputs = with pkgs; [ json-glib libarchive python3 ];
 
   installPhase = ''
     runHook preInstall
-    make install-cli PREFIX="$out"
+    make install-cli install-converter PREFIX="$out"
+    patchShebangs --host "$out/bin/bnd-convert"
     wrapProgram "$out/bin/bnd" \
       --prefix PATH : "${pkgs.lib.makeBinPath (with pkgs; [ gnutar gzip xz zstd ])}"
+    wrapProgram "$out/bin/bnd-convert" \
+      --prefix PATH : "$out/bin:${pkgs.lib.makeBinPath (with pkgs; [ binutils zstd ])}"
     runHook postInstall
   '';
 }

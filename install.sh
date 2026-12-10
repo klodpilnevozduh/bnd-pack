@@ -1,91 +1,130 @@
-#!/usr/bin/env bash
-set -Eeuo pipefail
+#!/bin/sh
+set -ef
 
-if [[ "${EUID}" -ne 0 ]]; then
-    echo "Ошибка: установщик необходимо запускать через sudo." >&2
-    echo "Пример: curl -fsSL https://raw.githubusercontent.com/klodpilnevozduh/bnd-pack/main/install.sh | sudo bash" >&2
+fail() {
+    printf 'install.sh: %s\n' "$*" >&2
     exit 1
-fi
-
-if [[ ! -r /etc/os-release ]]; then
-    echo "Ошибка: не найден /etc/os-release." >&2
-    exit 1
-fi
-# shellcheck disable=SC1091
-source /etc/os-release
-
-WORKDIR="$(mktemp -d)"
-cleanup() { rm -rf "$WORKDIR"; }
-trap cleanup EXIT
-
-install_build_dependencies() {
-    case "${ID}" in
-        debian|ubuntu|linuxmint|pop)
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update
-            apt-get install -y build-essential make pkg-config \
-                libjson-glib-dev libarchive-dev python3
-            ;;
-        fedora)
-            dnf install -y gcc-c++ make pkgconf-pkg-config \
-                json-glib-devel libarchive-devel python3
-            ;;
-        arch|manjaro|endeavouros|cachyos)
-            pacman -S --needed --noconfirm base-devel pkgconf \
-                json-glib libarchive python
-            ;;
-        void)
-            xbps-install -Sy base-devel pkg-config \
-                json-glib-devel libarchive-devel python3
-            ;;
-        opensuse*|opensuse-tumbleweed|opensuse-leap|opensuse-slowroll)
-            zypper --non-interactive refresh
-            zypper --non-interactive install gcc-c++ make pkg-config \
-                json-glib-devel libarchive-devel python3
-            ;;
-        alpine)
-            apk add build-base make pkgconf json-glib-dev libarchive-dev python3
-            ;;
-        solus)
-            eopkg install -y gcc make pkg-config json-glib-devel libarchive-devel python3
-            ;;
-        *)
-            echo "Ошибка: дистрибутив '${ID}' пока не поддерживается установщиком." >&2
-            echo "Поддерживаются Debian/Ubuntu, Fedora, Arch, Void, openSUSE, Alpine и Solus." >&2
-            exit 1
-            ;;
-    esac
 }
 
-echo "[BND] Установка зависимостей сборки для ${PRETTY_NAME:-$ID}..."
-install_build_dependencies
+usage() {
+    printf '%s\n' \
+        'Использование: ./install.sh [--skip-deps]' \
+        'Собирает и устанавливает bnd и bnd-convert из этого каталога.' \
+        'По умолчанию команды ставятся в ~/.local/bin, на NixOS — в профиль Nix.' \
+        'PREFIX задаёт другой каталог установки вне NixOS.' \
+        '--skip-deps пропускает команды системного пакетного менеджера.'
+}
 
-echo "[BND] Загрузка исходников..."
-curl -fL --retry 3 \
-    https://github.com/klodpilnevozduh/bnd-pack/archive/refs/heads/main.tar.gz \
-    -o "$WORKDIR/bnd-pack.tar.gz"
+skip_deps=false
+for arg do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --skip-deps) skip_deps=true ;;
+        *) fail "неизвестный параметр $arg (см. --help)" ;;
+    esac
+done
 
-mkdir "$WORKDIR/source"
-tar -xzf "$WORKDIR/bnd-pack.tar.gz" \
-    -C "$WORKDIR/source" --strip-components=1
+CDPATH='' cd -- "$(dirname -- "$0")"
+[ -f Makefile ] && [ -f src/bnd.cpp ] && [ -f tools/bnd-convert ] ||
+    fail 'запусти скрипт из распакованного архива с исходниками BND'
 
-cd "$WORKDIR/source"
+ID= ID_LIKE= VERSION_ID=
+if [ -r /etc/os-release ]; then
+    . /etc/os-release
+elif [ -r /usr/lib/os-release ]; then
+    . /usr/lib/os-release
+else
+    fail 'не удалось прочитать os-release'
+fi
 
-echo "[BND] Сборка..."
-make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+case "$ID" in
+    opensuse-microos|opensuse-aeon|opensuse-kalpa|opensuse-leap-micro|leap-micro|aeon|kalpa)
+        fail "адаптер openSUSE требует систему с обычным zypper ($ID)" ;;
+esac
 
-echo "[BND] Установка в /usr/local..."
-make install PREFIX=/usr/local
+# Как в адаптере BND, сначала проверяем ID, затем значения ID_LIKE.
+family=
+for name in "$ID" $ID_LIKE; do
+    case "$name" in
+        fedora|debian|arch|void|opensuse|alpine|solus|nixos) family=$name ;;
+        ubuntu|linuxmint|pop) family=debian ;;
+        manjaro|endeavouros|cachyos) family=arch ;;
+        opensuse-leap|opensuse-tumbleweed|opensuse-slowroll) family=opensuse ;;
+    esac
+    [ -z "$family" ] || break
+done
+[ -n "$family" ] || fail "дистрибутив ${ID:-неизвестен} не поддерживается"
 
-echo "[BND] Проверка..."
-test -x /usr/local/bin/bnd
-test -x /usr/local/bin/bnd-convert
-test -x /usr/local/libexec/bnd-archive
-/usr/local/bin/bnd --help >/dev/null 2>&1 || true
+if [ "$family" = nixos ]; then
+    command -v nix-env >/dev/null 2>&1 || fail 'не найдена команда nix-env'
+    nix-env --install --file ./default.nix
+    printf '%s\n' 'bnd и bnd-convert установлены в профиль Nix.'
+    exit 0
+fi
 
-echo
-echo "BND успешно установлен."
-echo "Команды: bnd, bnd-convert"
-echo "Помощник libarchive: /usr/local/libexec/bnd-archive"
-echo
-echo "Примечание: для чтения метаданных RPM конвертеру также нужна команда rpm."
+compiler=${CXX:-g++}
+suse_cxx_package=gcc-c++
+case "$family:$VERSION_ID" in
+    opensuse:15.*)
+        suse_cxx_package=gcc13-c++
+        compiler=${CXX:-g++-13}
+        ;;
+esac
+
+install_packages() {
+    command -v "$1" >/dev/null 2>&1 || fail "не найдена команда $1"
+    if [ -n "$elevate" ]; then
+        "$elevate" "$@"
+    else
+        "$@"
+    fi
+}
+
+if [ "$skip_deps" = false ]; then
+    elevate=
+    if [ "$(id -u)" != 0 ]; then
+        if [ "$family" = alpine ] && command -v doas >/dev/null 2>&1; then
+            elevate=doas
+        elif command -v sudo >/dev/null 2>&1; then
+            elevate=sudo
+        elif command -v doas >/dev/null 2>&1; then
+            elevate=doas
+        else
+            fail 'для установки системных зависимостей нужен sudo или doas. Если зависимости установлены, используй --skip-deps'
+        fi
+    fi
+
+    case "$family" in
+        fedora)
+            install_packages dnf install gcc-c++ make pkgconf-pkg-config json-glib-devel \
+                libarchive-devel binutils tar gzip xz zstd python3 ;;
+        debian)
+            install_packages apt-get update
+            install_packages apt-get install g++ make pkg-config libjson-glib-dev \
+                libarchive-dev binutils tar gzip xz-utils zstd python3 ;;
+        arch)
+            install_packages pacman -S --needed gcc make pkgconf json-glib libarchive \
+                binutils tar gzip xz zstd python ;;
+        void)
+            install_packages xbps-install -S gcc make pkg-config json-glib-devel \
+                libarchive-devel binutils tar gzip xz zstd python3 ;;
+        opensuse)
+            install_packages zypper install "$suse_cxx_package" make pkg-config \
+                json-glib-devel libarchive-devel binutils tar gzip xz zstd python3 ;;
+        alpine)
+            install_packages apk add build-base pkgconf json-glib-dev libarchive-dev \
+                tar gzip xz zstd python3 ;;
+        solus)
+            install_packages eopkg install -c system.devel
+            install_packages eopkg install json-glib-devel libarchive-devel tar gzip xz zstd ;;
+    esac
+fi
+
+prefix=${PREFIX:-"$HOME/.local"}
+make -B install-cli install-converter "CXX=$compiler" "PREFIX=$prefix"
+bin_dir=${DESTDIR:-}$prefix/bin
+printf 'bnd и bnd-convert установлены в %s\n' "$bin_dir"
+case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) printf 'Добавь %s в PATH или запускай команды по полному пути.\n' "$bin_dir" ;;
+esac

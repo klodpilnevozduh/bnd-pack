@@ -9,8 +9,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -21,6 +23,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <elf.h>
 #include <spawn.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -69,15 +72,12 @@ public:
     fs::path path;
 };
 
-// BND packages are installed system-wide. Runtime commands only need read/execute
-// access to this tree; install/remove are guarded by require_root().
 fs::path data_home() {
-    return "/var/lib/bnd";
-}
-
-void require_root(std::string_view action) {
-    if (geteuid() != 0)
-        fail("для команды 'bnd " + std::string(action) + "' требуются права root; используй sudo");
+    if (const char *xdg = getenv("XDG_DATA_HOME"); xdg && fs::path(xdg).is_absolute())
+        return xdg;
+    if (const char *home = getenv("HOME"); home && *home)
+        return fs::path(home) / ".local/share";
+    fail("не задан HOME");
 }
 
 std::string package_id(std::string id) {
@@ -140,12 +140,67 @@ std::string string_field(JsonObject *object, const char *key, bool required = fa
     return result;
 }
 
+struct Dependency {
+    std::string name, min_version;
+    std::map<std::string, Strings> abi;
+
+    bool constrained() const { return !min_version.empty() || !abi.empty(); }
+};
+
 struct Manifest {
     Json json;
     std::string id, name, version, kind;
     fs::path entry, icon;
-    Strings dependencies;
+    std::vector<Dependency> dependencies;
 };
+
+Dependency parse_dependency(JsonNode *node) {
+    Dependency dependency;
+    if (json_node_get_value_type(node) == G_TYPE_STRING) {
+        dependency.name = json_node_get_string(node);
+        return dependency;
+    }
+    if (!JSON_NODE_HOLDS_OBJECT(node)) fail("неверное поле dependencies");
+
+    static const std::regex release("[0-9]+(\\.[0-9]+)*");
+    static const std::regex soname("[A-Za-z0-9_][A-Za-z0-9_.+-]*\\.so(\\.[A-Za-z0-9_.+-]+)?");
+    static const std::regex version_node("[A-Za-z0-9_][A-Za-z0-9_.+-]*");
+    JsonObject *object = json_node_get_object(node);
+    JsonObjectIter iter;
+    json_object_iter_init(&iter, object);
+    const gchar *field;
+    JsonNode *value;
+    while (json_object_iter_next(&iter, &field, &value)) {
+        const std::string_view key = field;
+        if (key != "name" && key != "min_version" && key != "abi")
+            fail("неизвестное поле зависимости: " + std::string(field));
+    }
+    dependency.name = string_field(object, "name", true);
+    if (json_object_has_member(object, "min_version")) {
+        dependency.min_version = string_field(object, "min_version", true);
+        if (dependency.min_version.size() > 128 || !std::regex_match(dependency.min_version, release))
+            fail(dependency.name + ": min_version должен быть числом с точками, например 6.8.0");
+    }
+    if (auto *abi = json_object_get_member(object, "abi")) {
+        if (!JSON_NODE_HOLDS_OBJECT(abi)) fail(dependency.name + ": abi должен быть объектом JSON");
+        json_object_iter_init(&iter, json_node_get_object(abi));
+        while (json_object_iter_next(&iter, &field, &value)) {
+            if (std::string_view(field).size() > 255 || !std::regex_match(field, soname) || !JSON_NODE_HOLDS_ARRAY(value))
+                fail(dependency.name + ": ожидается SONAME и массив версий ABI: " + field);
+            auto &versions = dependency.abi[field];
+            JsonArray *array = json_node_get_array(value);
+            for (guint i = 0; i < json_array_get_length(array); ++i) {
+                JsonNode *item = json_array_get_element(array, i);
+                const char *version = json_node_get_value_type(item) == G_TYPE_STRING ? json_node_get_string(item) : nullptr;
+                if (!version || std::string_view(version).size() > 255 || !std::regex_match(version, version_node))
+                    fail(dependency.name + ": неверное имя версии ABI для " + field);
+                versions.emplace_back(version);
+            }
+        }
+    }
+    if (!dependency.constrained()) fail(dependency.name + ": укажи min_version или abi, либо используй строку");
+    return dependency;
+}
 
 Manifest parse_manifest(const std::string &text) {
     g_autoptr(JsonParser) parser = json_parser_new();
@@ -186,11 +241,8 @@ Manifest parse_manifest(const std::string &text) {
     JsonNode *deps = json_object_get_member(object, "dependencies");
     if (!deps || !JSON_NODE_HOLDS_ARRAY(deps)) fail("неверное поле dependencies");
     JsonArray *array = json_node_get_array(deps);
-    for (guint i = 0; i < json_array_get_length(array); ++i) {
-        JsonNode *part = json_array_get_element(array, i);
-        if (json_node_get_value_type(part) != G_TYPE_STRING) fail("неверное поле dependencies");
-        result.dependencies.emplace_back(json_node_get_string(part));
-    }
+    for (guint i = 0; i < json_array_get_length(array); ++i)
+        result.dependencies.push_back(parse_dependency(json_array_get_element(array, i)));
     return result;
 }
 
@@ -211,13 +263,85 @@ std::string read_manifest_file(const fs::path &path) {
     return std::string(std::istreambuf_iterator<char>(input), {});
 }
 
+struct stat regular_file(const Fd &file) {
+    struct stat info{};
+    if (fstat(file.get(), &info) != 0) system_fail("fstat");
+    if (!S_ISREG(info.st_mode)) fail("ожидается обычный файл");
+    return info;
+}
+
+void check_unchanged(const Fd &file, const struct stat &initial) {
+    const auto current = regular_file(file);
+    if (current.st_size != initial.st_size ||
+        current.st_mtim.tv_sec != initial.st_mtim.tv_sec || current.st_mtim.tv_nsec != initial.st_mtim.tv_nsec ||
+        current.st_ctim.tv_sec != initial.st_ctim.tv_sec || current.st_ctim.tv_nsec != initial.st_ctim.tv_nsec)
+        fail("архив изменился во время проверки или чтения");
+}
+
+std::string checksum(const Fd &file, const struct stat &initial) {
+    g_autoptr(GChecksum) digest = g_checksum_new(G_CHECKSUM_SHA256);
+    if (!digest) fail("не удалось инициализировать SHA-256");
+    std::array<guchar, 65536> buffer;
+    for (off_t offset = 0; offset < initial.st_size;) {
+        const auto limit = std::min<off_t>(buffer.size(), initial.st_size - offset);
+        const auto count = pread(file.get(), buffer.data(), limit, offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) system_fail("чтение архива для SHA-256");
+        if (count == 0) fail("архив изменился во время проверки SHA-256");
+        g_checksum_update(digest, buffer.data(), count);
+        offset += count;
+    }
+    check_unchanged(file, initial);
+    return g_checksum_get_string(digest);
+}
+
+std::string normalize_checksum(std::string digest) {
+    if (digest.size() != 64 || !std::ranges::all_of(digest, [](char c) { return g_ascii_isxdigit(c); }))
+        fail("SHA-256 должен содержать 64 шестнадцатеричные цифры");
+    std::ranges::transform(digest, digest.begin(), [](char c) { return g_ascii_tolower(c); });
+    return digest;
+}
+
+std::optional<std::string> checksum_sidecar(const fs::path &archive) {
+    auto path = archive;
+    path += ".sha256";
+    if (!fs::exists(fs::symlink_status(path))) return std::nullopt;
+    const Fd file(path, O_RDONLY | O_NONBLOCK);
+    const auto info = regular_file(file);
+    if (info.st_size > 8192) fail("слишком большой файл контрольной суммы: " + path.string());
+    std::string line(info.st_size, '\0');
+    for (size_t offset = 0; offset < line.size();) {
+        const auto count = read(file.get(), line.data() + offset, line.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) system_fail(path.string());
+        if (count == 0) fail("файл контрольной суммы изменился во время чтения");
+        offset += count;
+    }
+    check_unchanged(file, info);
+    if (line.ends_with('\n')) line.pop_back();
+    if (line.ends_with('\r')) line.pop_back();
+    if (line.find_first_of("\r\n") != std::string::npos || line.find('\0') != std::string::npos)
+        fail("ожидается одна контрольная сумма в " + path.string());
+    if (line.size() > 66 && line[64] == ' ' && (line[65] == ' ' || line[65] == '*'))
+        line.resize(64);
+    return normalize_checksum(std::move(line));
+}
+
+void verify_checksum(const Fd &file, const struct stat &initial, const std::string &expected) {
+    const auto actual = checksum(file, initial);
+    if (actual != expected)
+        fail("SHA-256 не совпадает. Ожидалось " + expected + ", получено " + actual);
+}
+
 class Bundle {
 public:
-    explicit Bundle(const fs::path &path)
+    explicit Bundle(const fs::path &path, const std::optional<std::string> &expected = std::nullopt)
         : fd_(path, O_RDONLY | O_NONBLOCK), reader_(archive_read_new(), archive_read_free) {
-        struct stat info{};
-        if (fstat(fd_.get(), &info) != 0) system_fail(path.string());
-        if (!S_ISREG(info.st_mode)) fail("ожидается обычный файл .bnd");
+        const auto info = regular_file(fd_);
+        if (expected) {
+            verify_checksum(fd_, info, *expected);
+            verified_ = info;
+        }
         if (!reader_) fail("не удалось создать архивный декодер");
         for (const auto enable : {archive_read_support_filter_gzip,
                                   archive_read_support_filter_xz,
@@ -238,6 +362,7 @@ public:
             fail("архив BND должен начинаться с manifest.json (до 64 КиБ)");
         std::string text;
         consume([&](const char *data, size_t count) { text.append(data, count); });
+        if (verified_) check_unchanged(fd_, *verified_);
         return parse_manifest(text);
     }
 
@@ -317,6 +442,7 @@ public:
             if (!fs::is_regular_file(status) && !fs::is_directory(status))
                 fail("ссылка не ведёт к файлу или каталогу: " + path.string());
         }
+        if (verified_) check_unchanged(fd_, *verified_);
     }
 
 private:
@@ -343,6 +469,7 @@ private:
     }
     Fd fd_;
     std::unique_ptr<archive, decltype(&archive_read_free)> reader_;
+    std::optional<struct stat> verified_;
 };
 
 std::vector<char *> argv_for(const Strings &arguments) {
@@ -392,6 +519,14 @@ constexpr RuntimeDependency runtime_catalog[] = {
     //                              openSUSE                Alpine               Solus              NixOS
     {"glibc:core",      {"glibc",                 "libc6",               "glibc",          "glibc",
                         "glibc",                nullptr,               "glibc",           "glibc"}},
+    {"libstdc++:core",   {"libstdc++",             "libstdc++6",          "libstdc++",       "libstdc++",
+                        "libstdc++6",           "libstdc++",            "libstdc++",        "stdenv.cc.cc.lib"}},
+    {"libgcc:core",      {"libgcc",                "libgcc-s1",           "libgcc",          "libgcc",
+                        "libgcc_s1",            "libgcc",               "libgcc",          "stdenv.cc.cc.lib"}},
+    {"libatomic:core",  {"libatomic",             "libatomic1",          "libatomic",      "libatomic",
+                        "libatomic1",            "libatomic",           "libgcc",         "stdenv.cc.cc.lib"}},
+    {"libxcrypt:compat", {"libxcrypt-compat",      "libcrypt1",           "libxcrypt-compat", "libxcrypt-compat",
+                        "libcrypt1",             nullptr,              "libxcrypt-compat", "libxcrypt-legacy"}},
     {"qt5:core",        {"qt5-qtbase",            "libqt5core5t64",       "qt5-base",       "qt5-core",
                         "libQt5Core5",          "qt5-qtbase",          "qt5-base",        "qt5.qtbase"}},
     {"qt6:core",        {"qt6-qtbase",            "libqt6core6t64",       "qt6-base",       "qt6-core",
@@ -408,10 +543,14 @@ constexpr RuntimeDependency runtime_catalog[] = {
                         "libQt5Network5",       "qt5-qtbase",          "qt5-base",        "qt5.qtbase"}},
     {"qt6:network",     {"qt6-qtbase",            "libqt6network6",       "qt6-base",       "qt6-network",
                         "libQt6Network6",       "qt6-qtbase",          "qt6-base",        "qt6.qtbase"}},
+    {"gtk2:core",       {"gtk2",                  "libgtk2.0-0t64",       nullptr,          "gtk+",
+                        "libgtk-2_0-0",         "gtk+2.0",              nullptr,          "gtk2"}},
     {"gtk3:core",       {"gtk3",                  "libgtk-3-0t64",        "gtk3",           "gtk+3",
                         "libgtk-3-0",           "gtk+3.0",             "gtk3",            "gtk3"}},
     {"gtk4:core",       {"gtk4",                  "libgtk-4-1",           "gtk4",           "gtk4",
                         "libgtk-4-1",           "gtk4.0",              "libgtk-4",        "gtk4"}},
+    {"gdk-pixbuf:core", {"gdk-pixbuf2",           "libgdk-pixbuf-2.0-0",  "gdk-pixbuf2",    "gdk-pixbuf",
+                        "libgdk_pixbuf-2_0-0",   "gdk-pixbuf",           "gdk-pixbuf",      "gdk-pixbuf"}},
     {"glib:core",       {"glib2",                 "libglib2.0-0t64",      "glib2",          "glib",
                         "libglib-2_0-0",        "glib",                "glib2",           "glib"}},
     {"openssl:core",    {"openssl3-libs",         "libssl3t64",           "openssl",        "libssl3",
@@ -454,8 +593,42 @@ constexpr RuntimeDependency runtime_catalog[] = {
                         "libdrm2",              "libdrm",              "libdrm",          "libdrm"}},
     {"gbm:core",        {"mesa-libgbm",           "libgbm1",              nullptr,          nullptr,
                         "libgbm1",              "mesa-gbm",            "mesalib",         "libgbm"}},
+    {"xcb:core",        {"libxcb",                "libxcb1",             "libxcb",         "libxcb",
+                        "libxcb1",              "libxcb",              "libxcb",          "libxcb"}},
     {"xcb:dri3",        {"libxcb",                "libxcb-dri3-0",        nullptr,          nullptr,
                         "libxcb-dri3-0",        "libxcb",              "libxcb",          "libxcb"}},
+    {"x11:core",        {"libX11",                "libx11-6",            "libx11",         "libX11",
+                        "libX11-6",             "libx11",              "libx11",          "libx11"}},
+    {"libsm:core",      {"libSM",                 "libsm6",              "libsm",          "libSM",
+                        "libSM6",               "libsm",               "libsm",           "libsm"}},
+    {"xcomposite:core", {"libXcomposite",         "libxcomposite1",      "libxcomposite",  "libXcomposite",
+                        "libXcomposite1",       "libxcomposite",       "libxcomposite",   "libxcomposite"}},
+    {"xdamage:core",    {"libXdamage",            "libxdamage1",         "libxdamage",     "libXdamage",
+                        "libXdamage1",          "libxdamage",          "libxdamage",      "libxdamage"}},
+    {"xext:core",       {"libXext",               "libxext6",            "libxext",        "libXext",
+                        "libXext6",             "libxext",             "libxext",         "libxext"}},
+    {"xfixes:core",     {"libXfixes",             "libxfixes3",          "libxfixes",       "libXfixes",
+                        "libXfixes3",           "libxfixes",           "libxfixes",       "libxfixes"}},
+    {"xrandr:core",     {"libXrandr",             "libxrandr2",          "libxrandr",       "libXrandr",
+                        "libXrandr2",           "libxrandr",           "libxrandr",       "libxrandr"}},
+    {"xkbcommon:core",  {"libxkbcommon",          "libxkbcommon0",       "libxkbcommon",   "libxkbcommon",
+                        "libxkbcommon0",        "libxkbcommon",        "libxkbcommon",   "libxkbcommon"}},
+    {"cairo:core",      {"cairo",                 "libcairo2",           "cairo",          "cairo",
+                        "libcairo2",            "cairo",               "cairo",          "cairo"}},
+    {"cups:core",       {"cups-libs",             "libcups2t64",         "libcups",        "libcups",
+                        "libcups2",             "cups-libs",           "cups",           "cups"}},
+    {"expat:core",      {"expat",                 "libexpat1",           "expat",          "expat",
+                        "libexpat1",            "expat",               "expat",          "expat"}},
+    {"nspr:core",       {"nspr",                  "libnspr4",            "nspr",           "nspr",
+                        "mozilla-nspr",         "nspr",                "nspr",           "nspr"}},
+    {"pango:core",      {"pango",                 "libpango-1.0-0",      "pango",          "pango",
+                        "libpango-1_0-0",       "pango",               "pango",          "pango"}},
+    {"pango:cairo",     {"pango",                 "libpangocairo-1.0-0", "pango",          "pango",
+                        "libpango-1_0-0",       "pango",               "pango",          "pango"}},
+    {"pango:ft2",       {"pango",                 "libpangoft2-1.0-0",   "pango",          "pango",
+                        "libpango-1_0-0",       "pango",               "pango",          "pango"}},
+    {"udev:core",       {"systemd-libs",          "libudev1",            "systemd-libs",   "eudev-libudev",
+                        "libudev1",             "eudev-libs",          "systemd",        "udev"}},
     {"libsecret:core",  {"libsecret",             "libsecret-1-0",        nullptr,          nullptr,
                         "libsecret-1-0",        "libsecret",           "libsecret",       "libsecret"}},
     {"gio:cli",         {"glib2",                 "libglib2.0-bin",       nullptr,          nullptr,
@@ -470,7 +643,7 @@ constexpr RuntimeDependency runtime_catalog[] = {
                         "xdg-desktop-portal-gtk", "xdg-desktop-portal-gtk", "xdg-desktop-portal-gtk", "xdg-desktop-portal-gtk"}},
 };
 
-Backend system_backend(std::string_view os_release = "/etc/os-release") {
+const std::map<std::string, Backend> &system_backends() {
     static const Strings freesm_runtime = {"ca-certificates", "fontconfig", "xdg-utils"};
     static const std::map<std::string, Backend> backends = {
         {"fedora", {{"dnf", "install"}, {
@@ -481,6 +654,9 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
             {"gles:core", {"libglvnd-gles"}},
             {"xdg-user-dirs:core", {"xdg-user-dirs"}},
             {"ca-certificates:core", {"ca-certificates"}},
+            {"atk:core", {"atk", "at-spi2-atk"}},
+            {"liberation-fonts:core", {"liberation-fonts-all"}},
+            {"wget:cli", {"wget2-wget"}},
             {"file:core", {"file"}},
             {"lsof:core", {"lsof"}},
             {"xz:cli", {"xz"}},
@@ -518,15 +694,21 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
             {"egl:core", {"libegl1"}},
             {"gles:core", {"libgles2"}},
             {"xdg-user-dirs:core", {"xdg-user-dirs"}},
+            {"ca-certificates:core", {"ca-certificates"}},
+            {"atk:core", {"libatk1.0-0t64", "libatk-bridge2.0-0t64"}},
+            {"liberation-fonts:core", {"fonts-liberation"}},
+            {"wget:cli", {"wget"}},
             {"localsend:runtime", {}},
             {"qt5:desktop", {"python3-pyqt5"}}, {"qt6:desktop", {"python3-pyqt6"}}, {"chess:core", {"python3-pip"}}
         }}},
         {"arch", {{"pacman", "-S", "--needed"}, {
             {"freesm:runtime", freesm_runtime},
+            {"atk:core", {"at-spi2-core"}},
             {"qt5:desktop", {"python-pyqt5"}}, {"qt6:desktop", {"python-pyqt6"}}, {"chess:core", {"python-pip"}}
         }}},
         {"void", {{"xbps-install", "-S"}, {
             {"freesm:runtime", freesm_runtime},
+            {"atk:core", {"atk", "at-spi2-atk"}},
             {"ayatana-appindicator:gtk3", {"libayatana-appindicator"}},
             {"ayatana-ido:gtk3", {"ayatana-ido"}},
             {"egl:core", {"libglvnd"}},
@@ -537,11 +719,13 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
         }}},
         {"opensuse", {{"zypper", "install"}, {
             {"freesm:runtime", freesm_runtime},
+            {"atk:core", {"libatk-1_0-0", "libatk-bridge-2_0-0"}},
             {"egl:core", {"libEGL1"}}, {"gles:core", {"libGLESv2-2"}},
             {"ca-certificates:core", {"ca-certificates"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
         }}},
         {"alpine", {{"apk", "add"}, {
             {"musl:core", {"musl"}},
+            {"atk:core", {"libatk-1.0", "libatk-bridge-2.0"}},
             {"egl:core", {"libglvnd-egl"}}, {"gles:core", {"libglvnd-gles"}},
             {"ca-certificates:core", {"ca-certificates"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
         }}},
@@ -551,10 +735,16 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
             {"ca-certificates:core", {"ca-certificates"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
         }}},
         {"nixos", {{"nix-build"}, {
+            {"atk:core", {"at-spi2-core"}},
             {"egl:core", {"libglvnd"}}, {"gles:core", {"libglvnd"}},
             {"ca-certificates:core", {"cacert"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
         }}},
     };
+    return backends;
+}
+
+Backend system_backend(std::string_view os_release = "/etc/os-release") {
+    const auto &backends = system_backends();
     static const std::map<std::string, std::string> aliases = {
         {"ubuntu", "debian"}, {"linuxmint", "debian"}, {"pop", "debian"},
         {"manjaro", "arch"}, {"endeavouros", "arch"}, {"cachyos", "arch"},
@@ -596,18 +786,26 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
                 package.resize(package.size() - 3);
             backend.packages.emplace(dependency.name, Strings{package});
         }
+        if (name == "debian" && debian_before_t64) {
+            for (auto &package : backend.packages.at("atk:core"))
+                package.resize(package.size() - 3);
+        }
         for (const std::string qt : {"qt5", "qt6"}) {
             backend.packages.emplace(qt + ":lite", backend.packages.at(qt + ":widgets"));
-            Strings meta;
-            for (const auto *part : {":widgets", ":network", ":svg"}) {
+            auto base = backend.packages.at(qt + ":widgets");
+            const auto append = [&](const char *part) {
                 for (const auto &package : backend.packages.at(qt + part))
-                    if (std::ranges::find(meta, package) == meta.end()) meta.push_back(package);
-            }
-            backend.packages.emplace(qt + ":meta", std::move(meta));
+                    if (std::ranges::find(base, package) == base.end()) base.push_back(package);
+            };
+            append(":network");
+            backend.packages.emplace(qt + ":base", base);
+            append(":svg");
+            backend.packages.emplace(qt + ":meta", std::move(base));
         }
 #ifndef __GLIBC__
         if (name == "void") {
             backend.packages.erase("glibc:core");
+            backend.packages.erase("libxcrypt:compat");
             backend.packages.erase("localsend:runtime");
             backend.packages.emplace("musl:core", Strings{"musl"});
         }
@@ -625,21 +823,167 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
     fail("неподдерживаемый дистрибутив: " + id);
 }
 
+std::string dependency_key(std::string key) {
+    std::ranges::transform(key, key.begin(), [](char c) { return g_ascii_tolower(c); });
+    return key;
+}
+
+const std::map<std::string, std::string> &dependency_aliases() {
+    static const auto aliases = [] {
+        std::map<std::string, std::string> result;
+        const auto add = [&](std::string_view alias, std::string_view target) {
+            auto key = dependency_key(std::string(alias));
+            if (key + ":core" != target) result.insert_or_assign(std::move(key), target);
+        };
+        const auto group = [&](std::string_view target, std::initializer_list<std::string_view> names) {
+            for (const auto name : names) add(name, target);
+        };
+        std::map<std::string, std::string_view> candidates;
+        for (const auto &entry : runtime_catalog) {
+            for (const auto *package : entry.packages) {
+                if (!package) continue;
+                auto key = dependency_key(package);
+                const auto [it, inserted] = candidates.try_emplace(std::move(key), entry.name);
+                if (!inserted && it->second != entry.name) it->second = {};
+            }
+        }
+        for (const auto &[alias, target] : candidates) {
+            if (!target.empty() && alias != "util-linux" && alias != "mesalib") add(alias, target);
+        }
+
+        group("glibc:core", {"libc6:core", "libc.so.6", "gnu-libc", "libm.so.6", "libdl.so.2",
+                            "libpthread.so.0", "librt.so.1", "libresolv.so.2", "ld-linux.so.2",
+                            "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1", "ld-linux-armhf.so.3",
+                            "ld-linux-riscv64-lp64d.so.1"});
+        group("musl:core", {"musl-libc", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1",
+                           "ld-musl-x86_64.so.1", "ld-musl-aarch64.so.1"});
+        group("libstdc++:core", {"libstdc++.so.6", "gcc-libs"});
+        group("libgcc:core", {"libgcc_s.so.1"});
+        group("libatomic:core", {"libatomic.so.1"});
+        group("libxcrypt:compat", {"libcrypt.so.1"});
+        group("qt5:base", {"qt5-base", "qt5.qtbase"});
+        group("qt6:base", {"qt6-base", "qt6.qtbase"});
+        group("qt5:core", {"libqt5core5", "libQt5Core.so.5"});
+        group("qt6:core", {"libqt6core6", "libQt6Core.so.6"});
+        group("qt5:widgets", {"libqt5widgets5", "libQt5Widgets.so.5"});
+        group("qt6:widgets", {"libQt6Widgets.so.6"});
+        group("qt5:network", {"qt5-qtbase", "libqt5network5", "libQt5Network.so.5"});
+        group("qt6:network", {"qt6-qtbase", "libQt6Network.so.6"});
+        group("qt5:svg", {"libQt5Svg.so.5"});
+        group("qt6:svg", {"libQt6Svg.so.6"});
+        group("qt5:desktop", {"pyqt5", "python3-qt5", "python3-pyqt5", "python-pyqt5"});
+        group("qt6:desktop", {"pyqt6", "python3-qt6", "python3-pyqt6", "python-pyqt6"});
+        group("gtk2:core", {"gtk-2", "gtk+2", "libgtk2.0-0", "libgtk-x11-2.0.so.0", "libgdk-x11-2.0.so.0"});
+        group("gtk3:core", {"gtk-3", "gtk+3", "libgtk-3", "libgtk-3.so.0", "libgdk-3.so.0"});
+        group("gtk4:core", {"gtk-4", "libgtk-4.so.1"});
+        group("gdk-pixbuf:core", {"libgdk-pixbuf2.0-0", "libgdk_pixbuf-2.0.so.0"});
+        group("glib:core", {"glib2", "libglib2.0-0", "libglib-2.0.so.0", "libgobject-2.0.so.0", "libgio-2.0.so.0"});
+        group("gio:cli", {"gio"});
+        group("openssl:core", {"openssl-libs", "libcrypto3", "libcrypto.so.3", "libssl.so.3"});
+        group("curl:core", {"libcurl.so.4"});
+        group("sqlite:core", {"libsqlite3.so.0"});
+        group("zlib:core", {"libz", "libz.so.1"});
+        group("zstd:core", {"libzstd.so.1"});
+        group("libpng:core", {"libpng16", "libpng16.so.16"});
+        group("freetype:core", {"libfreetype", "libfreetype.so.6"});
+        group("fontconfig:core", {"libfontconfig1", "libfontconfig.so.1"});
+        group("dbus:core", {"libdbus-1.so.3"});
+        group("alsa:core", {"libasound.so.2"});
+        group("pulseaudio:core", {"libpulse.so.0"});
+        group("pipewire:core", {"libpipewire-0.3-0", "libpipewire-0.3.so.0"});
+        group("vulkan:core", {"libvulkan.so.1"});
+        group("opengl:core", {"gl", "libGL.so.1", "libGLX.so.0"});
+        group("libnotify:core", {"libnotify.so.4"});
+        group("nss:core", {"libnss3.so", "libnssutil3.so", "libsmime3.so", "libssl3.so"});
+        group("atspi:core", {"libatspi2.0-0", "libatspi.so.0"});
+        group("drm:core", {"libdrm.so.2"});
+        group("gbm:core", {"libgbm.so.1"});
+        group("xcb:core", {"libxcb", "libxcb.so.1"});
+        group("xcb:dri3", {"libxcb-dri3.so.0"});
+        group("x11:core", {"libX11.so.6"});
+        group("libsm:core", {"libSM.so.6"});
+        group("xcomposite:core", {"libXcomposite.so.1"});
+        group("xdamage:core", {"libXdamage.so.1"});
+        group("xext:core", {"libXext.so.6"});
+        group("xfixes:core", {"libXfixes.so.3"});
+        group("xrandr:core", {"libXrandr.so.2"});
+        group("xkbcommon:core", {"libxkbcommon.so.0"});
+        group("atk:core", {"libatk-1.0.so.0", "libatk-bridge-2.0.so.0", "at-spi2-atk",
+                           "libatk1.0-0", "libatk1.0-0t64", "libatk-bridge2.0-0", "libatk-bridge2.0-0t64",
+                           "libatk-1_0-0", "libatk-bridge-2_0-0", "libatk-1.0", "libatk-bridge-2.0"});
+        group("cairo:core", {"libcairo.so.2"});
+        group("cups:core", {"libcups.so.2", "libcups2"});
+        group("expat:core", {"libexpat.so.1"});
+        group("nspr:core", {"libnspr4.so"});
+        group("pango:core", {"libpango-1.0.so.0", "libpango-1_0-0"});
+        group("pango:cairo", {"libpangocairo-1.0.so.0"});
+        group("pango:ft2", {"libpangoft2-1.0.so.0"});
+        group("udev:core", {"libudev.so.1"});
+        group("liberation-fonts:core", {"liberation-fonts-all", "fonts-liberation"});
+        group("wget:cli", {"wget", "wget2-wget"});
+        group("libsecret:core", {"libsecret-1.so.0"});
+        group("xtst:core", {"libXtst.so.6"});
+        group("uuid:core", {"libuuid.so.1"});
+        group("egl:core", {"libegl1", "libEGL.so.1", "libglvnd-egl"});
+        group("gles:core", {"libgles2", "libGLESv2-2", "libGLESv2.so.2", "libglvnd-gles"});
+        group("ca-certificates:core", {"cacert"});
+        group("ayatana-appindicator:gtk3", {"libayatana-appindicator", "libayatana-appindicator3-1",
+                                           "libayatana-appindicator-gtk3", "libayatana-appindicator3.so.1"});
+        group("ayatana-ido:gtk3", {"ayatana-ido", "libayatana-ido-gtk3", "libayatana-ido3-0.4-0",
+                                  "libayatana-ido3-0.4.so.0"});
+        group("xz:cli", {"xz", "xz-utils"});
+        group("sdl3:core", {"libsdl3-0", "libSDL3.so.0"});
+        group("sdl3:i686", {"sdl3.i686", "libsdl3-0:i386"});
+        group("glibc:i686", {"glibc.i686", "libc6:i386"});
+        group("libstdc++:i686", {"libstdc++.i686", "libstdc++6:i386", "libgcc.i686", "libgcc-s1:i386"});
+        group("udev:i686", {"systemd-libs.i686", "libudev1:i386"});
+        group("nss:i686", {"nss.i686", "libnss3:i386"});
+        group("x11:i686", {"libX11.i686", "libXext.i686", "libXinerama.i686", "libxcb.i686",
+                            "libx11-6:i386", "libxext6:i386", "libxinerama1:i386", "libxcb1:i386"});
+        group("xtst:i686", {"libXtst.i686", "libxtst6:i386"});
+        group("drm:i686", {"libdrm.i686", "libdrm2:i386"});
+        group("opengl:i686", {"libglvnd-glx.i686", "libgl1:i386"});
+        group("vulkan:i686", {"vulkan-loader.i686", "libvulkan1:i386"});
+        group("pulseaudio:i686", {"pulseaudio-libs.i686", "libpulse0:i386"});
+        group("pipewire:i686", {"pipewire-libs.i686", "libpipewire-0.3-0:i386", "libpipewire-0.3-0t64:i386"});
+        group("steam:devices", {"steam-devices"});
+        return result;
+    }();
+    return aliases;
+}
+
 std::string canonical_dependency(const std::string &name) {
-    if (name == "libc6" || name == "libc6:core") return "glibc:core";
-    return name.find(':') == std::string::npos ? name + ":core" : name;
+    auto key = dependency_key(name);
+    const auto &aliases = dependency_aliases();
+    if (const auto match = aliases.find(key); match != aliases.end()) return match->second;
+    if (key.find(':') == std::string::npos) return key + ":core";
+    return key;
+}
+
+std::map<std::string, std::string> dependency_catalog() {
+    auto catalog = dependency_aliases();
+    const auto add = [&](std::string_view name) {
+        catalog.try_emplace(std::string(name), name);
+        if (name.ends_with(":core")) catalog.try_emplace(std::string(name.substr(0, name.size() - 5)), name);
+    };
+    for (const auto &entry : runtime_catalog) add(entry.name);
+    for (const auto &[family, backend] : system_backends()) {
+        for (const auto &[name, packages] : backend.packages) add(name);
+    }
+    return catalog;
 }
 
 constexpr auto nix_ld = "/run/current-system/sw/share/nix-ld/lib/ld.so";
 constexpr auto nix_ld_libraries = "/run/current-system/sw/share/nix-ld/lib";
 
-void install_nix_dependencies(const Strings &packages, const fs::path &link) {
+bool nix_loader_available() {
     const char *loader = getenv("NIX_LD");
-    if (!fs::is_regular_file(loader && *loader ? loader : nix_ld))
-        fail("включи programs.nix-ld.enable в конфигурации NixOS и примени её через nixos-rebuild switch");
+    return fs::is_regular_file(loader && *loader ? loader : nix_ld);
+}
+
+void install_nix_dependencies(const Strings &packages, const fs::path &link) {
     std::string inputs, qt_plugins;
     for (const auto &package : packages) {
-        if (package == "glibc") continue;
         inputs += " pkgs." + package;
         if (package == "qt5.qtbase" || package == "qt5.qtsvg" ||
             package == "qt6.qtbase" || package == "qt6.qtsvg") {
@@ -656,52 +1000,341 @@ void install_nix_dependencies(const Strings &packages, const fs::path &link) {
     if (!fs::is_regular_file(link)) fail("Nix не создал ссылку на зависимости");
 }
 
-bool install_dependencies(const Manifest &manifest, const fs::path &base, bool gui) {
-    if (manifest.dependencies.empty()) return false;
+struct DependencyPlan {
+    Strings command, installed, missing, unchecked, errors;
+    std::map<std::string, Strings> mappings;
+    Strings compatibility, pending_checks;
+    bool chess = false;
+};
+
+std::optional<int> query_packages(const Strings &args, gchar **output = nullptr) {
+    auto argv = argv_for(args);
+    auto flags = G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL;
+    if (!output) flags |= G_SPAWN_STDOUT_TO_DEV_NULL;
+    int status;
+    g_auto(GStrv) env = g_environ_setenv(g_get_environ(), "LC_ALL", "C", TRUE);
+    if (!g_spawn_sync(nullptr, argv.data(), env, GSpawnFlags(flags), nullptr, nullptr,
+                      output, nullptr, &status, nullptr) || !WIFEXITED(status))
+        return std::nullopt;
+    return WEXITSTATUS(status);
+}
+
+std::optional<bool> package_installed(std::string_view manager, const std::string &package) {
+    if (manager == "apt-get") {
+        g_autofree gchar *output = nullptr;
+        const auto status = query_packages({"dpkg-query", "-W", "-f=${db:Status-Status}", "--", package}, &output);
+        if (status == 0) return output && std::string_view(output) == "installed";
+        if (status == 1) return false;
+        return std::nullopt;
+    }
+
+    Strings query;
+    if (manager == "dnf" || manager == "zypper") query = {"/usr/bin/rpm", "-q", "--", package};
+    else if (manager == "pacman") query = {"pacman", "-Q", "--", package};
+    else if (manager == "xbps-install") query = {"xbps-query", "-p", "pkgver", package};
+    else if (manager == "apk") query = {"apk", "info", "--installed", package};
+    else return std::nullopt;
+
+    const auto status = query_packages(query);
+    if (status == 0) return true;
+    if (status == 1) return false;
+    return std::nullopt;
+}
+
+std::string query_output(const Strings &args) {
+    g_autofree gchar *output = nullptr;
+    if (query_packages(args, &output) != 0 || !output) return {};
+    return g_strstrip(output);
+}
+
+bool rpm_backend(std::string_view manager) {
+    return manager == "dnf" || manager == "zypper";
+}
+
+bool supports_compatibility(std::string_view manager) {
+    return rpm_backend(manager) || manager == "apt-get" || manager == "pacman" || manager == "xbps-install";
+}
+
+std::string installed_version(std::string_view manager, const std::string &package) {
+    if (rpm_backend(manager)) {
+        utsname host{};
+        if (uname(&host) != 0) system_fail("uname");
+        const auto arch = package.ends_with(".i686") ? "i686" :
+            (std::string_view(host.machine) == "armv7l" ? "armv7hl" : host.machine);
+        std::istringstream records(query_output({"/usr/bin/rpm", "-q", "--qf", "%{VERSION}\\t%{ARCH}\\n", "--", package}));
+        std::string version, candidate_arch, candidate;
+        while (records >> version >> candidate_arch) {
+            if (candidate_arch != arch && candidate_arch != "noarch") continue;
+            if (!candidate.empty() && candidate != version) return {};
+            candidate = version;
+        }
+        return candidate;
+    }
+    if (manager == "apt-get") return query_output({"dpkg-query", "-W", "-f=${Version}", "--", package});
+    if (manager == "pacman") {
+        std::istringstream result(query_output({"pacman", "-Q", "--", package}));
+        std::string name, version;
+        if (result >> name >> version && name == package) return version;
+        return {};
+    }
+    const auto release = query_output({"xbps-query", "-p", "pkgver", package});
+    const auto prefix = package + '-';
+    return release.starts_with(prefix) ? release.substr(prefix.size()) : std::string{};
+}
+
+std::optional<bool> version_at_least(std::string version, const std::string &minimum) {
+    static const std::regex prefix(R"(^(?:[0-9]+:)?([0-9]+(?:\.[0-9]+)*)(.*)$)");
+    std::smatch match;
+    if (!std::regex_match(version, match, prefix)) return std::nullopt;
+    std::istringstream actual(match[1].str()), required(minimum);
+    std::string have, want;
+    const auto significant_digits = [](const std::string &digits) {
+        const auto nonzero = digits.find_first_not_of('0');
+        return nonzero == std::string::npos ? std::string_view{} : std::string_view(digits).substr(nonzero);
+    };
+    for (;;) {
+        const bool more_actual = static_cast<bool>(std::getline(actual, have, '.'));
+        const bool more_required = static_cast<bool>(std::getline(required, want, '.'));
+        if (!more_actual && !more_required) break;
+        const auto a = more_actual ? significant_digits(have) : std::string_view{};
+        const auto b = more_required ? significant_digits(want) : std::string_view{};
+        if (a.size() != b.size()) return a.size() > b.size();
+        if (a != b) return a > b;
+    }
+    auto suffix = dependency_key(match[2].str());
+    if (suffix.find('~') != std::string::npos) return false;
+    const auto text = suffix.find_first_not_of("._+-");
+    if (text == std::string::npos) return true;
+    const auto label = std::string_view(suffix).substr(text);
+    return !label.starts_with("rc") && !label.starts_with("alpha") && !label.starts_with("beta") &&
+        !label.starts_with("pre") && !label.starts_with("dev") && !label.starts_with("snapshot");
+}
+
+Strings package_paths(std::string_view manager, const std::string &package) {
+    Strings args;
+    if (rpm_backend(manager)) args = {"/usr/bin/rpm", "-ql", "--", package};
+    else if (manager == "apt-get") args = {"dpkg-query", "-L", "--", package};
+    else if (manager == "pacman") args = {"pacman", "-Qql", "--", package};
+    else args = {"xbps-query", "-f", package};
+    std::istringstream listing(query_output(args));
+    Strings paths;
+    std::string line;
+    while (std::getline(listing, line)) {
+        if (manager == "xbps-install") line = line.substr(0, line.find(" -> "));
+        if (line.starts_with('/')) paths.push_back(line);
+    }
+    return paths;
+}
+
+std::optional<std::array<unsigned char, 4>> elf_target(const fs::path &path) {
+    std::array<unsigned char, 20> header{};
+    std::ifstream input(path, std::ios::binary);
+    if (!input.read(reinterpret_cast<char *>(header.data()), header.size()) ||
+        header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' || header[3] != 'F')
+        return std::nullopt;
+    return std::array{header[4], header[5], header[18], header[19]};
+}
+
+bool library_provides_abi(const fs::path &path, const std::string &soname, const Strings &required, bool i686) {
+    static const auto native_target = elf_target("/proc/self/exe");
+    auto target = native_target;
+    if (i686) {
+        if (!target || (*target)[1] != ELFDATA2LSB || (*target)[3] != 0 ||
+            ((*target)[2] != EM_X86_64 && (*target)[2] != EM_386)) return false;
+        (*target)[0] = ELFCLASS32;
+        (*target)[2] = EM_386;
+    }
+    if (!target || elf_target(path) != target) return false;
+    std::istringstream elf(query_output({"readelf", "-WdV", "--", path.string()}));
+    std::string line;
+    std::set<std::string> versions;
+    bool found_soname = false, in_definitions = false;
+    while (std::getline(elf, line)) {
+        if (line.find("(SONAME)") != std::string::npos)
+            found_soname = line.ends_with("[" + soname + "]");
+        if (line.starts_with("Version ")) in_definitions = line.starts_with("Version definition section ");
+        const auto name = line.find("  Name: ");
+        if (in_definitions && name != std::string::npos) versions.insert(line.substr(name + 8));
+    }
+    return found_soname && std::ranges::all_of(required, [&](const auto &version) { return versions.contains(version); });
+}
+
+void check_compatibility(const Dependency &dependency, const Strings &packages, DependencyPlan &plan) {
+    if (!supports_compatibility(plan.command.front())) {
+        plan.errors.push_back(dependency.name + ": проверка версий и ABI пока недоступна для " + plan.command.front());
+        return;
+    }
+    if (packages.empty()) {
+        plan.errors.push_back(dependency.name + ": нет системных пакетов для проверки совместимости");
+        return;
+    }
+    bool pending = false;
+    const bool i686 = canonical_dependency(dependency.name).ends_with(":i686");
+    Strings paths;
+    for (const auto &package : packages) {
+        if (std::ranges::find(plan.missing, package) != plan.missing.end()) {
+            pending = true;
+            continue;
+        }
+        if (std::ranges::find(plan.unchecked, package) != plan.unchecked.end()) {
+            plan.errors.push_back(dependency.name + ": не удалось проверить установку пакета " + package);
+            continue;
+        }
+        if (!dependency.min_version.empty()) {
+            const auto version = installed_version(plan.command.front(), package);
+            const auto meets = version_at_least(version, dependency.min_version);
+            const auto requirement = package + " >= " + dependency.min_version;
+            if (!meets) plan.errors.push_back(dependency.name + ": не удалось определить версию для " + requirement);
+            else if (!*meets) plan.errors.push_back(dependency.name + ": требуется " + requirement +
+                ", установлена версия " + version + "; обнови системный пакет");
+            else plan.compatibility.push_back(requirement + " (установлена " + version + ")");
+        }
+        if (!dependency.abi.empty()) {
+            auto files = package_paths(plan.command.front(), package);
+            paths.insert(paths.end(), std::make_move_iterator(files.begin()), std::make_move_iterator(files.end()));
+        }
+    }
+    if (!dependency.abi.empty() && query_packages({"readelf", "--version"}) != 0) {
+        plan.errors.push_back(dependency.name + ": для проверки ABI нужен GNU readelf (binutils)");
+        return;
+    }
+    for (const auto &[soname, versions] : dependency.abi) {
+        const bool found = std::ranges::any_of(paths, [&](const fs::path &path) {
+            return path.filename() == soname && fs::is_regular_file(path) &&
+                library_provides_abi(path, soname, versions, i686);
+        });
+        std::string requirement = soname;
+        for (const auto &version : versions) requirement += " " + version;
+        if (found) plan.compatibility.push_back(dependency.name + ": ABI " + requirement);
+        else if (!pending) plan.errors.push_back(dependency.name + ": не найден совместимый ABI " + requirement);
+    }
+    if (pending) plan.pending_checks.push_back(dependency.name);
+}
+
+DependencyPlan plan_dependencies(const Manifest &manifest, const fs::path &base) {
+    DependencyPlan plan;
+    if (manifest.dependencies.empty()) return plan;
     const auto backend = system_backend();
-    const auto &manager = backend.command.front();
+    plan.command = backend.command;
+    const auto &manager = plan.command.front();
+    std::set<std::string> seen_dependencies, seen_packages;
+    std::vector<std::pair<const Dependency *, const Strings *>> constraints;
     Strings packages;
     for (const auto &dependency : manifest.dependencies) {
-        const auto name = canonical_dependency(dependency);
+        const auto name = canonical_dependency(dependency.name);
+        const bool first = seen_dependencies.insert(name).second;
         const auto match = backend.packages.find(name);
         if (match == backend.packages.end()) {
+            if (!first) continue;
             if (manager == "apk" && (name.starts_with("glibc:") || name == "localsend:runtime"))
-                fail("приложению нужна glibc, а Alpine использует musl; нужна сборка для musl");
-            if (name == "glibc:core" || (name == "localsend:runtime" && !backend.packages.contains("glibc:core")))
-                fail("приложению нужна glibc");
-            fail("для этого дистрибутива не настроена зависимость " + dependency + ". Доступные имена: bnd deps");
+                plan.errors.push_back(dependency.name + ": Alpine использует musl, нужна сборка для musl");
+            else if (name == "glibc:core" || (name == "localsend:runtime" && !backend.packages.contains("glibc:core")))
+                plan.errors.push_back(dependency.name + ": приложению нужна glibc");
+            else
+                plan.errors.push_back(dependency.name + ": нет соответствия для этого дистрибутива. Доступные имена: bnd deps");
+            continue;
         }
+        if (dependency.constrained()) constraints.emplace_back(&dependency, &match->second);
+        if (!first) continue;
+        plan.mappings.emplace(dependency.name, match->second);
         for (const auto &package : match->second)
-            if (std::ranges::find(packages, package) == packages.end()) packages.push_back(package);
+            if (seen_packages.insert(package).second) packages.push_back(package);
     }
     if (manager == "nix-build") {
-        if (manifest.kind != "native") fail("адаптер NixOS пока поддерживает пакеты BND типа native");
-        install_nix_dependencies(packages, base / "bnd/nix" / manifest.id);
+        if (manifest.kind != "native") plan.errors.push_back("адаптер NixOS пока поддерживает пакеты BND типа native");
+        else if (!nix_loader_available())
+            plan.errors.push_back("включи programs.nix-ld.enable в конфигурации NixOS и примени её через nixos-rebuild switch");
+        else if (std::erase(packages, "glibc"))
+            plan.installed.push_back("glibc");
+        plan.unchecked = std::move(packages);
+        for (const auto &[dependency, mapping] : constraints) check_compatibility(*dependency, *mapping, plan);
+        return plan;
+    }
+
+    std::optional<std::set<std::string>> solus_installed;
+    if (manager == "eopkg" && !packages.empty()) {
+        g_autofree gchar *output = nullptr;
+        if (query_packages({"eopkg", "--no-color", "list-installed"}, &output) == 0 && output) {
+            solus_installed.emplace();
+            std::istringstream lines(output);
+            std::string line, name;
+            while (std::getline(lines, line)) {
+                std::istringstream columns(line);
+                if (columns >> name) solus_installed->insert(name);
+            }
+        }
+    }
+    for (const auto &package : packages) {
+        const auto installed = solus_installed ? std::optional(solus_installed->contains(package)) :
+            package_installed(manager, package);
+        if (installed == true) plan.installed.push_back(package);
+        else if (installed == false) plan.missing.push_back(package);
+        else plan.unchecked.push_back(package);
+    }
+    for (const auto &[dependency, mapping] : constraints) check_compatibility(*dependency, *mapping, plan);
+    plan.chess = seen_dependencies.contains("chess:core") &&
+        !fs::is_regular_file(base / "bnd/shared/chess/__init__.py");
+    return plan;
+}
+
+void print_packages(const char *label, const Strings &packages) {
+    if (packages.empty()) return;
+    std::cout << label << ':';
+    for (const auto &package : packages) std::cout << ' ' << package;
+    std::cout << '\n';
+}
+
+void preview_install(const Manifest &manifest, const fs::path &base) {
+    std::cout << manifest.name << ' ' << manifest.version << " (" << manifest.id << ")\n";
+    if (fs::exists(fs::symlink_status(base / "bnd/apps" / manifest.id)))
+        fail("пакет уже установлен; сначала удалите его");
+    const auto plan = plan_dependencies(manifest, base);
+    if (plan.command.empty()) {
+        std::cout << "В манифесте нет зависимостей.\n";
+        return;
+    }
+    print_packages("Пакетный менеджер", plan.command);
+    for (const auto &[name, packages] : plan.mappings) print_packages(name.c_str(), packages);
+    print_packages("Уже установлены", plan.installed);
+    print_packages("Потребуются системные пакеты", plan.missing);
+    print_packages(plan.command.front() == "nix-build" ? "Будут переданы Nix" : "Статус не определён", plan.unchecked);
+    for (const auto &item : plan.compatibility) std::cout << "Совместимость подтверждена: " << item << '\n';
+    print_packages("Будут проверены после установки системных пакетов", plan.pending_checks);
+    if (plan.chess) std::cout << "Общая библиотека BND: chess==1.11.2 (PyPI)\n";
+    for (const auto &error : plan.errors) std::cout << "Ошибка: " << error << '\n';
+    if (!plan.errors.empty()) fail("зависимости разрешены не полностью");
+}
+
+bool install_dependencies(const Manifest &manifest, const fs::path &base, bool gui) {
+    auto plan = plan_dependencies(manifest, base);
+    if (!plan.errors.empty()) fail(plan.errors.front());
+    if (plan.command.empty()) return false;
+    const auto &manager = plan.command.front();
+    if (manager == "nix-build") {
+        install_nix_dependencies(plan.unchecked, base / "bnd/nix" / manifest.id);
         return true;
     }
-    if (manager == "dnf" || manager == "zypper") {
-        std::erase_if(packages, [](const auto &package) {
-            return command({"/usr/bin/rpm", "-q", "--", package}, true) == 0;
-        });
-    } else if (manager == "apk") {
-        std::erase_if(packages, [](const auto &package) {
-            return command({"apk", "info", "--installed", package}, true) == 0;
-        });
-    }
+    auto &packages = plan.missing;
+    packages.insert(packages.end(), plan.unchecked.begin(), plan.unchecked.end());
     if (!packages.empty() && gui && manager != "dnf")
         fail("на этом дистрибутиве установите зависимости через bnd install в терминале");
     if (!packages.empty()) {
-        Strings args = backend.command;
+        Strings args = plan.command;
         if (gui) args = {"/usr/bin/pkexec", "/usr/bin/dnf", "install", "--assumeyes"};
         else if (geteuid() != 0)
             args.insert(args.begin(), manager == "apk" && access("/usr/bin/doas", X_OK) == 0 ? "/usr/bin/doas" : "sudo");
         args.insert(args.end(), packages.begin(), packages.end());
-        std::cout << "Потребуются системные пакеты:";
-        for (const auto &package : packages) std::cout << ' ' << package;
-        std::cout << std::endl;
+        print_packages("Потребуются системные пакеты", packages);
+        std::cout << std::flush;
         checked_command(args);
+        if (std::ranges::any_of(manifest.dependencies, &Dependency::constrained)) {
+            const auto checked = plan_dependencies(manifest, base);
+            if (!checked.errors.empty()) fail(checked.errors.front());
+            if (!checked.pending_checks.empty())
+                fail("после установки остались непроверенные зависимости: " + checked.pending_checks.front());
+        }
     }
-    if (std::ranges::find(manifest.dependencies, "chess:core") != manifest.dependencies.end()) {
+    if (plan.chess) {
         const auto shared = base / "bnd/shared";
         if (!fs::is_regular_file(shared / "chess/__init__.py")) {
             fs::create_directories(shared);
@@ -786,7 +1419,7 @@ void install_bundle(const fs::path &base, Bundle &bundle, const Manifest &manife
         const bool nix_runtime = install_dependencies(manifest, base, gui);
         fs::rename(payload, destination);
         moved = true;
-        write_launcher(base, destination, fs::path("/usr/share/applications") / ("bnd-" + manifest.id + ".desktop"), manifest, nix_runtime);
+        write_launcher(base, destination, base / "applications" / ("bnd-" + manifest.id + ".desktop"), manifest, nix_runtime);
     } catch (...) {
         std::error_code ignored;
         if (fs::is_symlink(nix_link, ignored)) fs::remove(nix_link, ignored);
@@ -843,10 +1476,12 @@ void launch(const fs::path &base, const std::string &id) {
 
 void help() {
     std::cout << "Использование:\n"
-                 "  bnd build [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd\n"
+                 "  bnd build [--checksum] [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd\n"
                  "  bnd inspect ПАКЕТ.bnd\n"
-                 "  bnd deps [ИМЯ]\n"
-                 "  bnd install [--gui] ПАКЕТ.bnd\n"
+                 "  bnd checksum ПАКЕТ.bnd\n"
+                 "  bnd verify ПАКЕТ.bnd [SHA256]\n"
+                 "  bnd deps [ИМЯ | --aliases | --catalog]\n"
+                 "  bnd install [--dry-run | --gui] [--sha256 SHA256] ПАКЕТ.bnd\n"
                  "  bnd run ID\n"
                  "  bnd remove ID\n";
 }
@@ -858,7 +1493,17 @@ void run(const Strings &args) {
     }
     const auto &action = args.front();
     if (action == "deps") {
-        if (args.size() > 2) fail("использование: bnd deps [ИМЯ]");
+        if (args.size() > 2) fail("использование: bnd deps [ИМЯ | --aliases | --catalog]");
+        if (args.size() == 2 && args[1] == "--catalog") {
+            for (const auto &[name, target] : dependency_catalog())
+                std::cout << name << " -> " << target << '\n';
+            return;
+        }
+        if (args.size() == 2 && args[1] == "--aliases") {
+            for (const auto &[alias, target] : dependency_aliases())
+                std::cout << alias << " -> " << target << '\n';
+            return;
+        }
         const auto backend = system_backend();
         const auto print = [](const std::string &name, const Strings &packages) {
             std::cout << name << ':';
@@ -875,16 +1520,38 @@ void run(const Strings &args) {
         }
         return;
     }
-    if (action == "build") {
-        const std::string_view usage = "использование: bnd build [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd";
-        std::string_view compression = "xz";
-        size_t first = 1;
-        if (args.size() > 1 && args[1] == "--compression") {
-            if (args.size() != 5) fail(std::string(usage));
-            compression = args[2];
-            first = 3;
+    if (action == "checksum" || action == "verify") {
+        const bool verify = action == "verify";
+        if (args.size() < 2 || args.size() > (verify ? 3 : 2))
+            fail(verify ? "использование: bnd verify ПАКЕТ.bnd [SHA256]" :
+                          "использование: bnd checksum ПАКЕТ.bnd");
+        const fs::path path = args[1];
+        const Fd file(path, O_RDONLY | O_NONBLOCK);
+        const auto info = regular_file(file);
+        if (!verify) {
+            std::cout << checksum(file, info) << '\n';
+            return;
         }
-        if (args.size() != first + 2) fail(std::string(usage));
+        const auto expected = args.size() == 3 ? std::optional(normalize_checksum(args[2])) :
+            checksum_sidecar(path);
+        if (!expected) fail("не найден файл " + path.string() + ".sha256; укажи SHA-256 явно");
+        verify_checksum(file, info, *expected);
+        std::cout << "SHA-256 совпадает: " << path.string() << '\n';
+        return;
+    }
+    if (action == "build") {
+        const std::string usage = "использование: bnd build [--checksum] [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd";
+        std::string_view compression = "xz";
+        bool write_checksum = false;
+        size_t first = 1;
+        while (first < args.size() && args[first].starts_with('-')) {
+            const auto &option = args[first++];
+            if (option == "--") break;
+            if (option == "--checksum") write_checksum = true;
+            else if (option == "--compression" && first < args.size()) compression = args[first++];
+            else fail(usage);
+        }
+        if (args.size() != first + 2) fail(usage);
 
         std::string compressor;
         if (compression == "xz") compressor = "xz -6 -T4";
@@ -900,13 +1567,26 @@ void run(const Strings &args) {
         const auto temporary = stage.path / "package.bnd";
         checked_command({"tar", "--format=pax", "--use-compress-program", compressor,
                          "-cf", temporary.string(), "-C", source.string(), "--", "manifest.json", "files"});
+        const Fd publish_lock(output.parent_path(), O_RDONLY | O_DIRECTORY);
+        while (flock(publish_lock.get(), LOCK_EX) != 0)
+            if (errno != EINTR) system_fail("блокировка каталога сборки");
+        auto sidecar = output;
+        sidecar += ".sha256";
+        const auto temporary_sum = stage.path / "package.sha256";
+        // Keep an existing sidecar in sync when replacing its archive.
+        write_checksum = write_checksum || fs::exists(fs::symlink_status(sidecar));
+        if (write_checksum) {
+            if (fs::is_directory(fs::symlink_status(sidecar)))
+                fail("путь для контрольной суммы занят каталогом: " + sidecar.string());
+            const Fd file(temporary, O_RDONLY);
+            write_text(temporary_sum, checksum(file, regular_file(file)) + '\n');
+        }
         fs::rename(temporary, output);
+        if (write_checksum) fs::rename(temporary_sum, sidecar);
         std::cout << "Создан: " << args[first + 1] << '\n';
+        if (write_checksum) std::cout << "Создана контрольная сумма: " << sidecar.string() << '\n';
         return;
     }
-
-    if (action == "install" || action == "remove")
-        require_root(action);
 
     const auto base = data_home();
     const auto apps = base / "bnd/apps";
@@ -933,22 +1613,26 @@ void run(const Strings &args) {
             if (flock(lock.get(), LOCK_EX | LOCK_NB) != 0) system_fail("пакет занят");
             if (!fs::is_directory(apps / id)) fail("пакет не установлен");
             fs::remove_all(apps / id);
-            fs::remove(fs::path("/usr/share/applications") / ("bnd-" + id + ".desktop"));
+            fs::remove(base / "applications" / ("bnd-" + id + ".desktop"));
             fs::remove(base / "bnd/nix" / id);
             std::cout << "Удалён: " << id << '\n';
         }
         return;
     }
 
-    if (action == "update" || action == "upgrade")
-        fail("команда '" + action + "' пока не реализована: в BND ещё нет системы репозиториев");
     if (action != "install") fail("неизвестная команда: " + action);
     std::string archive, expected_id, expected_version;
-    bool gui = false, options = true;
+    std::optional<std::string> expected_digest;
+    bool gui = false, dry_run = false, options = true;
     for (size_t i = 1; i < args.size(); ++i) {
         const auto &arg = args[i];
         if (options && arg == "--") options = false;
         else if (options && arg == "--gui") gui = true;
+        else if (options && arg == "--dry-run") dry_run = true;
+        else if (options && arg == "--sha256") {
+            if (++i == args.size()) fail("пропущено значение для --sha256");
+            expected_digest = normalize_checksum(args[i]);
+        }
         else if (options && (arg == "--expected-id" || arg == "--expected-version")) {
             if (++i == args.size()) fail("пропущено значение для " + arg);
             (arg == "--expected-id" ? expected_id : expected_version) = args[i];
@@ -959,11 +1643,17 @@ void run(const Strings &args) {
         }
     }
     if (archive.empty()) fail("укажи архив .bnd");
-    Bundle bundle(archive);
+    if (gui && dry_run) fail("используй только один из флагов --gui и --dry-run");
+    if (!expected_digest) expected_digest = checksum_sidecar(archive);
+    Bundle bundle(archive, expected_digest);
     const auto manifest = bundle.manifest();
     if ((!expected_id.empty() && manifest.id != expected_id) ||
         (!expected_version.empty() && manifest.version != expected_version))
         fail("пакет изменился после открытия карточки");
+    if (dry_run) {
+        preview_install(manifest, base);
+        return;
+    }
     fs::create_directories(locks);
     const Fd lock(locks / (manifest.id + ".lock"), O_CREAT | O_RDWR | O_NOFOLLOW);
     if (flock(lock.get(), LOCK_EX | LOCK_NB) != 0) system_fail("пакет занят");
