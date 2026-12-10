@@ -1,9 +1,11 @@
 #include <gnome-software.h>
+
 #ifdef BND_GS_LEGACY_API
-+#define BND_GS_NO_EVENT
-+#else
-+#define BND_GS_NO_EVENT NULL, NULL,
-+#endif
+#define BND_GS_NO_EVENT
+#else
+#define BND_GS_NO_EVENT NULL, NULL,
+#endif
+
 static void
 complete (GObject *object, GAsyncResult *result, gpointer user_data)
 {
@@ -65,7 +67,7 @@ main (int argc, char **argv)
 	g_assert_cmpint (gs_app_get_state (app), ==, GS_APP_STATE_AVAILABLE_LOCAL);
 	check_installed_count (plugin, 0);
 
-	api->install_apps_async (plugin, apps, 0, NULL, NULL, BND_GS_NO_EVENT NULL, NULL, NULL, complete, &result)
+	api->install_apps_async (plugin, apps, 0, NULL, NULL, BND_GS_NO_EVENT NULL, NULL, NULL, complete, &result);
 	g_autoptr(GAsyncResult) installed = wait_for_result (&result);
 	gboolean installed_ok = api->install_apps_finish (plugin, installed, &error);
 	g_assert_no_error (error);
@@ -74,7 +76,7 @@ main (int argc, char **argv)
 	g_assert_cmpstr (gs_app_get_version (app), ==, "1.0");
 	check_installed_count (plugin, 1);
 
-	api->uninstall_apps_async (plugin, apps, 0, NULL, NULL, BND_GS_NO_EVENT NULL, NULL, NULL, complete, &result)
+	api->uninstall_apps_async (plugin, apps, 0, NULL, NULL, BND_GS_NO_EVENT NULL, NULL, NULL, complete, &result);
 	g_autoptr(GAsyncResult) removed = wait_for_result (&result);
 	gboolean removed_ok = api->uninstall_apps_finish (plugin, removed, &error);
 	g_assert_no_error (error);
