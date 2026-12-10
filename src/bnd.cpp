@@ -1305,6 +1305,29 @@ void preview_install(const Manifest &manifest, const fs::path &base) {
     if (!plan.errors.empty()) fail("зависимости разрешены не полностью");
 }
 
+Strings graphical_install_command(const Strings &command) {
+    const auto &manager = command.front();
+    fs::path executable;
+    for (const auto *directory : {"/usr/bin", "/usr/sbin", "/sbin", "/bin"}) {
+        const auto candidate = fs::path(directory) / manager;
+        if (access(candidate.c_str(), X_OK) == 0) {
+            executable = candidate;
+            break;
+        }
+    }
+    if (executable.empty() || access("/usr/bin/pkexec", X_OK) != 0)
+        fail("для установки системных зависимостей нужен Polkit и " + manager +
+             "; можно установить пакет через bnd install в терминале");
+
+    Strings args = {"/usr/bin/pkexec", "--disable-internal-agent", executable.string()};
+    if (manager == "zypper") args.push_back("--non-interactive");
+    else if (manager == "eopkg") args.push_back("--yes-all");
+    args.insert(args.end(), command.begin() + 1, command.end());
+    if (manager == "dnf" || manager == "apt-get") args.push_back("--assume-yes");
+    else if (manager == "pacman") args.push_back("--noconfirm");
+    else if (manager == "xbps-install") args.push_back("-y");
+    return args;
+}
 bool install_dependencies(const Manifest &manifest, const fs::path &base, bool gui) {
     auto plan = plan_dependencies(manifest, base);
     if (!plan.errors.empty()) fail(plan.errors.front());
@@ -1316,12 +1339,9 @@ bool install_dependencies(const Manifest &manifest, const fs::path &base, bool g
     }
     auto &packages = plan.missing;
     packages.insert(packages.end(), plan.unchecked.begin(), plan.unchecked.end());
-    if (!packages.empty() && gui && manager != "dnf")
-        fail("на этом дистрибутиве установите зависимости через bnd install в терминале");
     if (!packages.empty()) {
-        Strings args = plan.command;
-        if (gui) args = {"/usr/bin/pkexec", "/usr/bin/dnf", "install", "--assumeyes"};
-        else if (geteuid() != 0)
+        Strings args = gui ? graphical_install_command(plan.command) : plan.command;
+        if (!gui && geteuid() != 0)
             args.insert(args.begin(), manager == "apk" && access("/usr/bin/doas", X_OK) == 0 ? "/usr/bin/doas" : "sudo");
         args.insert(args.end(), packages.begin(), packages.end());
         print_packages("Потребуются системные пакеты", packages);
