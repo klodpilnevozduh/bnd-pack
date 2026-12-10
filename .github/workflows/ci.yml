@@ -1,0 +1,123 @@
+name: BND CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.distro }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: Fedora
+            image: fedora:45
+            setup: >-
+              dnf -y install gcc-c++ make pkgconf-pkg-config json-glib-devel
+              libarchive-devel binutils tar gzip xz zstd python3
+          - distro: Debian
+            image: debian:trixie
+            setup: |
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends g++ make pkg-config libjson-glib-dev \
+                libarchive-dev binutils tar gzip xz-utils zstd python3
+          - distro: Arch Linux
+            image: archlinux:base
+            setup: >-
+              pacman -Syu --noconfirm --needed gcc make pkgconf json-glib libarchive
+              binutils tar gzip xz zstd python
+          - distro: Void Linux
+            image: ghcr.io/void-linux/void-glibc:latest
+            setup: |
+              xbps-install -Syu xbps
+              xbps-install -Syu
+              xbps-install -y gcc make pkg-config json-glib-devel libarchive-devel \
+                binutils tar gzip xz zstd python3
+          - distro: openSUSE
+            image: opensuse/tumbleweed:latest
+            setup: |
+              zypper --non-interactive --gpg-auto-import-keys refresh
+              zypper --non-interactive install --no-recommends gcc-c++ make pkg-config \
+                json-glib-devel libarchive-devel binutils tar gzip xz zstd python3
+          - distro: Alpine
+            image: alpine:3.23
+            setup: >-
+              apk add --no-cache build-base pkgconf json-glib-dev libarchive-dev
+              binutils tar gzip xz zstd python3
+          - distro: Solus
+            # https://hub.docker.com/r/silkeh/solus
+            image: silkeh/solus:devel
+            setup: |
+              eopkg update-repo
+              eopkg install -y libjson-glib-devel libarchive-devel binutils tar gzip xz zstd
+          - distro: NixOS
+            # https://nix.dev/manual/nix/2.34/installation/installing-docker
+            image: nixos/nix:latest
+            setup: nix-channel --update
+
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build and test BND
+        env:
+          BND_DISTRO: ${{ matrix.distro }}
+          BND_IMAGE: ${{ matrix.image }}
+          BND_SETUP: ${{ matrix.setup }}
+        run: |
+          docker run --rm -i \
+            --env BND_DISTRO --env BND_SETUP \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --entrypoint /bin/sh "$BND_IMAGE" -eu -s -- /src <<'CI'
+          sh -ec "$BND_SETUP"
+
+          work=$(mktemp -d)
+          mkdir -p "$work/source" "$work/sample/files/bin"
+          cp -R "$1/." "$work/source"
+          cd "$work/source"
+
+          if [ "$BND_DISTRO" = NixOS ]; then
+            nix-build --option sandbox false --out-link "$work/install"
+            nix-build --option sandbox false --out-link "$work/xz" \
+              --expr 'let pkgs = import <nixpkgs> {}; in pkgs.lib.getBin pkgs.xz'
+            export PATH="$work/xz/bin:$PATH"
+          else
+            make install-cli install-converter PREFIX="$work/install"
+          fi
+          export PATH="$work/install/bin:$PATH"
+          export XDG_DATA_HOME="$work/data"
+
+          if [ "$BND_DISTRO" != NixOS ]; then
+            bnd deps > "$work/deps"
+            test -s "$work/deps"
+          fi
+          bnd-convert --help > "$work/converter-help"
+
+          printf '%s\n' '#!/bin/sh' 'echo "BND CI OK"' > "$work/sample/files/bin/bnd-ci"
+          chmod +x "$work/sample/files/bin/bnd-ci"
+          cat > "$work/sample/manifest.json" <<'MANIFEST'
+          {"id":"bnd-ci","name":"BND CI","version":"1.0","kind":"native","entry":"bin/bnd-ci","dependencies":[]}
+          MANIFEST
+
+          bundle="$work/bnd-ci.bnd"
+          if grep -qi 'tar\.xz' "$work/converter-help"; then
+            tar -cJf "$work/bnd-ci-1.0.tar.xz" -C "$work/sample/files" bin
+            bnd-convert "$work/bnd-ci-1.0.tar.xz" "$bundle"
+          else
+            bnd build "$work/sample" "$bundle"
+          fi
+          bnd inspect "$bundle" > "$work/manifest.json"
+          grep -E '"id"[[:space:]]*:[[:space:]]*"bnd-ci"' "$work/manifest.json"
+          bnd install "$bundle"
+          test "$(bnd run bnd-ci)" = 'BND CI OK'
+          bnd remove bnd-ci
+          CI
