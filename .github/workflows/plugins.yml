@@ -42,10 +42,17 @@ jobs:
             --entrypoint /bin/sh "$BND_IMAGE" -eu -s <<'CI'
           case "$BND_DISTRO" in
             Fedora)
-              dnf -y install gcc-c++ make pkgconf-pkg-config json-glib-devel \
-                libarchive-devel binutils tar gzip xz zstd
+              set -- gcc-c++ make pkgconf-pkg-config json-glib-devel libarchive-devel \
+                binutils tar gzip xz zstd
               if [ "$BND_PLUGIN" = gnome-software ]; then
+                dnf -y install "$@"
                 dnf -y install gnome-software-devel gtk4-devel appstream-devel glib2-devel dbus-daemon
+              else
+                # The offscreen test does not use H.264 playback.
+                dnf -y --disable-repo=fedora-cisco-openh264 --setopt=install_weak_deps=False install "$@" \
+                  cmake cpio curl-minimal dnf5-plugins qt6-qtbase-devel qt6-qtdeclarative-devel \
+                  kf6-kcoreaddons-devel kf6-kconfig-devel kf6-ki18n kf6-kiconthemes \
+                  kf6-kio-core-libs appstream-qt qcoro-qt6
               fi
               ;;
             Debian)
@@ -112,6 +119,7 @@ jobs:
             kde-discover)
               case "$BND_DISTRO" in
                 Fedora)
+                  # The library RPM requires the Discover UI. Extract only the library for the test.
                   dnf --disable-repo=fedora-cisco-openh264 download \
                     --arch="$(uname -m)" --destdir="$work" plasma-discover-libs
                   set -- "$work"/plasma-discover-libs-*.rpm
@@ -122,14 +130,12 @@ jobs:
                   (cd "$work" && cpio -id --quiet --no-absolute-filenames ".${lib}" < discover.cpio)
                   lib="$work$lib"
                   test -f "$lib"
-
-                  discover_src="$work/discover"
-                  mkdir "$discover_src"
                   curl -fsSL --retry 3 -o "$work/discover.tar.xz" \
                     "https://download.kde.org/stable/plasma/$version/discover-$version.tar.xz"
+                  discover_src="$work/discover"
+                  mkdir "$discover_src"
                   tar -xf "$work/discover.tar.xz" --strip-components=1 -C "$discover_src"
                   ;;
-
                 Debian)
                   apt-get install -y --no-install-recommends cmake dpkg-dev plasma-discover
                   apt-get build-dep -y --no-install-recommends plasma-discover
@@ -154,13 +160,6 @@ jobs:
           CMAKE
                 cmake -S "$discover_src" -B "$work/build" -DBUILD_TESTING=OFF -DCMAKE_SKIP_RPATH=ON
               fi
-              backend_dir="$discover_src/libdiscover/backends/BndBackend"
-              cp /src/.github/tests/kde-discover.cpp "$backend_dir/"
-              cat >> "$backend_dir/CMakeLists.txt" <<'CMAKE'
-          add_executable(bnd-discover-ci kde-discover.cpp)
-          target_link_libraries(bnd-discover-ci PRIVATE Discover::Common Qt::Gui)
-          CMAKE
-              cmake -S "$discover_src" -B "$work/build" -DBUILD_TESTING=OFF -DCMAKE_SKIP_RPATH=ON
               cmake --build "$work/build" --target bnd-backend bnd-discover-ci --parallel 2
               backend=$(find "$work/build" -type f -name bnd-backend.so -print -quit)
               test_program=$(find "$work/build" -type f -name bnd-discover-ci -print -quit)
