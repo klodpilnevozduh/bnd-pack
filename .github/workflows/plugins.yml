@@ -112,18 +112,24 @@ jobs:
             kde-discover)
               case "$BND_DISTRO" in
                 Fedora)
-                set -- gcc-c++ make pkgconf-pkg-config json-glib-devel libarchive-devel \
-                binutils tar gzip xz zstd
-                if [ "$BND_PLUGIN" = gnome-software ]; then
-                dnf -y install "$@"
-                dnf -y install gnome-software-devel gtk4-devel appstream-devel glib2-devel dbus-daemon
-                else
-                dnf -y --disable-repo=fedora-cisco-openh264 --setopt=install_weak_deps=False install "$@" \
-                  cmake cpio curl-minimal dnf5-plugins qt6-qtbase-devel qt6-qtdeclarative-devel \
-                  kf6-kcoreaddons-devel kf6-kconfig-devel kf6-ki18n kf6-kiconthemes \
-                  kf6-kio-core-libs appstream-qt qcoro-qt6
-                fi
-                ;;
+                  dnf --disable-repo=fedora-cisco-openh264 download \
+                    --arch="$(uname -m)" --destdir="$work" plasma-discover-libs
+                  set -- "$work"/plasma-discover-libs-*.rpm
+                  test "$#" -eq 1 && test -f "$1" || exit 1
+                  version=$(rpm -qp --qf '%{VERSION}' "$1")
+                  lib=$(rpm -qpl "$1" | grep '/libDiscoverCommon\.so$')
+                  rpm2cpio "$1" > "$work/discover.cpio"
+                  (cd "$work" && cpio -id --quiet --no-absolute-filenames ".${lib}" < discover.cpio)
+                  lib="$work$lib"
+                  test -f "$lib"
+
+                  discover_src="$work/discover"
+                  mkdir "$discover_src"
+                  curl -fsSL --retry 3 -o "$work/discover.tar.xz" \
+                    "https://download.kde.org/stable/plasma/$version/discover-$version.tar.xz"
+                  tar -xf "$work/discover.tar.xz" --strip-components=1 -C "$discover_src"
+                  ;;
+
                 Debian)
                   apt-get install -y --no-install-recommends cmake dpkg-dev plasma-discover
                   apt-get build-dep -y --no-install-recommends plasma-discover
