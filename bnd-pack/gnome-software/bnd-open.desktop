@@ -1,7 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=GNOME Software (BND)
-Exec=gnome-software --local-filename %f
-MimeType=application/x-bnd;
-NoDisplay=true
-Terminal=false
