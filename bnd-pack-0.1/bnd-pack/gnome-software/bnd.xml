@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="application/x-bnd">
-    <comment>BND package</comment>
-    <comment xml:lang="ru">Пакет BND</comment>
-    <glob pattern="*.bnd"/>
-  </mime-type>
-</mime-info>
