@@ -1,0 +1,6 @@
+{
+  "id": "bnd-chess",
+  "version": "0.1.0",
+  "entry": "chess_app.py",
+  "dependencies": ["qt6:desktop", "chess:core"]
+}

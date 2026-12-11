@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Discover (BND)
+Exec=plasma-discover --local-filename %f
+MimeType=application/x-bnd;
+NoDisplay=true
+Terminal=false
