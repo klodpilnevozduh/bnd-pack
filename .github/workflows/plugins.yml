@@ -140,6 +140,19 @@ jobs:
                   ;;
               esac
               sh /src/kde-discover/prepare.sh "$discover_src"
+              if [ "$BND_DISTRO" = Fedora ]; then
+                cmake -S /src/.github/tests/kde-discover -B "$work/build" \
+                  -DDISCOVER_SOURCE="$discover_src" -DDISCOVER_LIBRARY="$lib" \
+                  -DDISCOVER_VERSION="$version" -DCMAKE_SKIP_RPATH=ON
+              else
+                backend_dir="$discover_src/libdiscover/backends/BndBackend"
+                cp /src/.github/tests/kde-discover.cpp "$backend_dir/"
+                cat >> "$backend_dir/CMakeLists.txt" <<'CMAKE'
+          add_executable(bnd-discover-ci kde-discover.cpp)
+          target_link_libraries(bnd-discover-ci PRIVATE Discover::Common Qt::Gui)
+          CMAKE
+                cmake -S "$discover_src" -B "$work/build" -DBUILD_TESTING=OFF -DCMAKE_SKIP_RPATH=ON
+              fi
               backend_dir="$discover_src/libdiscover/backends/BndBackend"
               cp /src/.github/tests/kde-discover.cpp "$backend_dir/"
               cat >> "$backend_dir/CMakeLists.txt" <<'CMAKE'
