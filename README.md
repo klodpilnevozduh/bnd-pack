@@ -14,6 +14,7 @@ from the project directory as your regular user.
 ```sh
 git clone https://github.com/klodpilnevozduh/bnd-pack.git
 cd bnd-pack
+chmod +x install.sh
 ./install.sh
 ```
 
