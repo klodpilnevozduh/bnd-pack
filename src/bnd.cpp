@@ -1526,7 +1526,7 @@ void help() {
                  "  bnd run ID\n"
                  "  bnd remove ID\n";
                  "  bnd list\n"
-                 "  bnd info ID\n"
+                 "  bnd info ID\n";
 }
 
 void run(const Strings &args) {
