@@ -112,16 +112,22 @@ jobs:
             kde-discover)
               case "$BND_DISTRO" in
                 Fedora)
-                  dnf -y install cmake curl-minimal dnf5-plugins plasma-discover
-                  release=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' plasma-discover)
-                  version=$(rpm -q --qf '%{VERSION}' plasma-discover)
-                  dnf -y builddep "$release"
+                  # The library RPM requires the Discover UI. Extract only the library for the test.
+                  dnf --disable-repo=fedora-cisco-openh264 download \
+                    --arch="$(uname -m)" --destdir="$work" plasma-discover-libs
+                  set -- "$work"/plasma-discover-libs-*.rpm
+                  test "$#" -eq 1 && test -f "$1" || exit 1
+                  version=$(rpm -qp --qf '%{VERSION}' "$1")
+                  lib=$(rpm -qpl "$1" | grep '/libDiscoverCommon\.so$')
+                  rpm2cpio "$1" > "$work/discover.cpio"
+                  (cd "$work" && cpio -id --quiet --no-absolute-filenames ".${lib}" < discover.cpio)
+                  lib="$work$lib"
+                  test -f "$lib"
                   curl -fsSL --retry 3 -o "$work/discover.tar.xz" \
                     "https://download.kde.org/stable/plasma/$version/discover-$version.tar.xz"
                   discover_src="$work/discover"
                   mkdir "$discover_src"
                   tar -xf "$work/discover.tar.xz" --strip-components=1 -C "$discover_src"
-                  lib=$(rpm -ql plasma-discover-libs | grep '/libDiscoverCommon\.so$')
                   ;;
                 Debian)
                   apt-get install -y --no-install-recommends cmake dpkg-dev plasma-discover
