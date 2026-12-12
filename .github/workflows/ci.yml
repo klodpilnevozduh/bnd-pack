@@ -41,6 +41,18 @@ jobs:
               xbps-install -Syu
               xbps-install -y gcc make pkg-config json-glib-devel libarchive-devel \
                 binutils tar gzip xz zstd python3
+          - distro: ALT Linux
+            image: alt:p11
+            setup: |
+              apt-get update
+              apt-get install -y gcc-c++ make pkg-config libjson-glib-devel \
+                libarchive-devel binutils tar gzip xz zstd python3
+          - distro: Gentoo
+            image: gentoo/stage3:amd64-openrc
+            setup: |
+              emerge-webrsync
+              emerge --oneshot --getbinpkg virtual/pkgconfig dev-libs/json-glib \
+                'app-arch/libarchive[lzma,zstd]' app-arch/zstd
           - distro: openSUSE
             image: opensuse/tumbleweed:latest
             setup: |
