@@ -1,57 +1,38 @@
 # BND в KDE Discover
 
-Модуль рассчитан на Discover из Plasma 6.3 и более новых выпусков Plasma 6.
-Discover использует внутренний API, поэтому модуль нужно собирать из
-исходников той же версии, что установлена в системе. Версию можно проверить
-командой `QT_QPA_PLATFORM=offscreen plasma-discover --version`.
+Этот модуль рассчитан на Discover 6.8.4 в Fedora 45. Discover использует
+внутренний API, поэтому для сборки бери исходники той версии, которую
+показывает `rpm -q plasma-discover`. Модуль передаёт чтение, установку,
+запуск и удаление пакетов менеджеру BND.
 
-На Fedora и Debian из каталога BND запусти установщик от своего пользователя.
-На Debian должны быть включены репозитории исходников `deb-src`.
+Из каталога BND установи менеджер от своего пользователя:
 
 ```sh
-./install.sh --kde-discover
+./install.sh
 ```
 
-Если исходники нужной версии уже распакованы и зависимости сборки
-установлены, используй `./install.sh --skip-deps --discover-source /путь/к/исходникам`.
-Установщик соберёт модуль во временной копии исходников. Готовый модуль
-той же версии можно установить через
-`./install.sh --skip-deps --discover-plugin /путь/к/bnd-backend.so`.
-
-### Ручная сборка
-
-Установи CMake, компилятор C++ и зависимости сборки `plasma-discover` из
-своего дистрибутива. В Fedora и Debian их можно установить из метаданных
-пакета после включения репозиториев исходников.
+Установи инструменты и зависимости сборки Discover. Для команды
+`dnf builddep` должны быть доступны исходные пакеты Fedora.
 
 ```sh
-# Fedora
 sudo dnf install cmake gcc-c++ extra-cmake-modules
 sudo dnf builddep plasma-discover
-
-# Debian
-sudo apt install cmake g++
-sudo apt build-dep plasma-discover
 ```
 
-Возьми исходники пакета своего дистрибутива. В Debian их распаковывает
-`apt source plasma-discover`. Для пакета, собранного из чистого релиза KDE,
-подойдёт соответствующий архив из [каталога релизов Plasma](https://download.kde.org/stable/plasma/).
-В командах ниже подставь каталог этих исходников.
+Скачай и распакуй [исходники Discover 6.8.4](https://download.kde.org/stable/plasma/6.8.4/discover-6.8.4.tar.xz).
+Ниже предполагается, что они находятся в `~/Downloads/discover-6.8.4`.
+Сценарий добавляет модуль в дерево исходников. Сборка создаёт модуль для
+штатного Discover.
 
 ```sh
-discover_src="$HOME/Downloads/discover-ВЕРСИЯ"
+discover_src="$HOME/Downloads/discover-6.8.4"
 discover_build="$discover_src/build-bnd"
 sh ./kde-discover/prepare.sh "$discover_src"
-cmake -S "$discover_src" -B "$discover_build" \
-  -DBUILD_TESTING=OFF -DCMAKE_SKIP_RPATH=ON \
-  -DCMAKE_INSTALL_PREFIX=/usr -DKDE_INSTALL_USE_QT_SYS_PATHS=ON
+cmake -S "$discover_src" -B "$discover_build" -DBUILD_TESTING=OFF -DCMAKE_SKIP_RPATH=ON
 cmake --build "$discover_build" --target bnd-backend --parallel 2
-sudo cmake --install "$discover_build/libdiscover/backends/BndBackend"
+backend=$(find "$discover_build" -type f -name bnd-backend.so -print -quit)
+test -n "$backend" && sudo install -Dm755 "$backend" "$(qtpaths6 --plugin-dir)/discover/bnd-backend.so"
 ```
-
-Команда установки берёт каталог плагинов из конфигурации Qt и устанавливает
-модуль BND. Для [NixOS](../README.md#nixos) используется оверлей.
 
 Модуль ищет `bnd` в `~/.local/bin`, затем в `PATH`. Для явного пути к команде
 передай `-DBND_COMMAND=/путь/к/bnd` при конфигурации CMake. В ранее настроенном
@@ -68,6 +49,6 @@ plasma-discover --listbackends
 plasma-discover --local-filename "$PWD/chess.bnd"
 ```
 
-В списке модулей должен появиться `bnd-backend`. Установка недостающих
-системных зависимостей подтверждается в графическом диалоге Polkit.
+В списке модулей должен появиться `bnd-backend`. Системные зависимости при
+установке в Fedora подтверждаются в графическом диалоге Polkit.
 Приложение BND устанавливается для текущего пользователя.

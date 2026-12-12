@@ -1,80 +1,88 @@
 # BND
 
-BND (Bundle) — прототип формата установочных пакетов для Linux. Автор
-приложения указывает зависимости в манифесте, а BND сопоставляет их с
-пакетами текущего дистрибутива. Приложение устанавливается в пользовательский
-каталог, появляется в меню и использует общие библиотеки системы без
-контейнера.
+BND (Bundle) is a prototype Linux application package format. An application
+ships its files and a manifest that names its dependencies. BND maps those
+names to packages for the current distribution, installs the application for
+the current user, and adds a desktop launcher. Applications use shared system
+libraries and run directly on the host.
 
-## Сборка и установка
+## Install BND
 
-Распакуй архив с исходниками или клонируй репозиторий. Из каталога BND запусти:
+Clone the repository or extract the source archive, then run the installer
+from the project directory as your regular user.
 
 ```sh
+git clone https://github.com/klodpilnevozduh/bnd-pack.git
+cd bnd-pack
 ./install.sh
 ```
 
-Скрипт определяет дистрибутив по `os-release`, устанавливает зависимости
-через его пакетный менеджер и собирает `bnd` и `bnd-convert`. Запускай скрипт
-от своего пользователя. Системный менеджер пакетов запросит права через
-`sudo` или `doas`. На Alpine включи репозиторий `community`. На Arch и
-производных скрипт использует текущие базы пакетов.
+The installer detects the distribution from `os-release`, installs build
+dependencies through its package manager, and builds `bnd` and
+`bnd-convert` in a temporary directory. System package installation uses
+`sudo` or `doas` when needed. On Alpine, enable the `community` repository.
+On Arch and its derivatives, the installer uses the existing package databases.
 
-Скрипт собирает `bnd` во временном каталоге и переносит команды в
-`~/.local/bin` по умолчанию. При необходимости добавь этот каталог в `PATH`.
-Если зависимости сборки уже установлены, используй
-`./install.sh --skip-deps`. На NixOS скрипт устанавливает команды в
-пользовательский профиль Nix, используя `<nixpkgs>`.
+The default location is `~/.local/bin`. Add it to your current shell if the
+commands are unavailable after installation.
 
-Для ручной сборки нужны компилятор с C++20, GNU Make, pkg-config, JSON-GLib и
-libarchive. Для сборки самих архивов нужны GNU tar и выбранный компрессор.
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Use `./install.sh --skip-deps` when the build dependencies are already
+installed. If direct execution fails with `Permission denied` in an older
+checkout, run `sh ./install.sh`. Outside NixOS, `PREFIX` selects a different
+installation prefix. On NixOS, the installer uses `<nixpkgs>` to install BND
+into your user profile.
+
+### Build manually
+
+You need a C++20 compiler, GNU Make, pkg-config, JSON-GLib, and libarchive.
+Building archives also requires GNU tar and the selected compressor.
+`bnd-convert` requires Python 3.12 or later.
 
 ```sh
 make
-make install-cli
-make install-converter
+make install-cli install-converter
 ```
 
-Менеджер можно запускать из папки проекта через `./bnd`. Конвертеру нужен
-Python 3.12 или новее.
+Run `./bnd` directly from the project directory after building.
+BND has package manager adapters for Fedora, Debian and derivatives, Arch
+and derivatives, Void, openSUSE, Solus, Alpine, ALT Linux, Gentoo, and NixOS. For platform
+requirements, including musl on Alpine and nix-ld on NixOS, see the
+[dependency guide](DEPENDENCIES.md).
 
-Адаптеры установки есть для Fedora, Debian и производных, Arch и
-производных, Void, openSUSE, Solus, Alpine и NixOS. Для Alpine собирай
-приложение под musl. На NixOS для готовых динамических Linux-бинарников
-нужен `nix-ld`. Команды сборки и перечень зависимостей смотри в
-[DEPENDENCIES.md](DEPENDENCIES.md).
+## Quick start
 
-## Быстрый старт
-
-В репозитории есть шахматы на PyQt6 для двух игроков за одним компьютером.
-На Fedora, Debian, Arch и Void их можно использовать для проверки
-установки. Примеру также нужен доступ к PyPI для библиотеки `chess`.
+The repository includes a two-player PyQt6 chess app. Use it to try BND on
+Fedora, Debian, Arch, or Void. The app uses the `chess` library from PyPI.
 
 ```sh
-./bnd build example chess.bnd
-./bnd inspect chess.bnd
-./bnd install --dry-run chess.bnd
-./bnd install chess.bnd
-./bnd run bnd-chess
-./bnd remove bnd-chess
+bnd build --checksum example chess.bnd
+bnd inspect chess.bnd
+bnd install --dry-run chess.bnd
+bnd install chess.bnd
+bnd run bnd-chess
+bnd remove bnd-chess
 ```
 
-Установка зависимостей через системный менеджер может запросить права
-администратора. `bnd remove` удаляет приложение и ярлык. Системные
-библиотеки остаются доступны другим приложениям.
+`--dry-run` reads the manifest and the local system package database. It
+shows how dependencies map to system packages, which packages are already
+installed, and which direct dependencies are needed. BND checks declared
+versions and ABIs for installed libraries. Checks that require missing
+libraries continue during installation. See
+[version and ABI compatibility](DEPENDENCIES.md#version-and-abi-compatibility).
 
-`--dry-run` читает манифест и локальную базу системных пакетов. Он
-показывает соответствия имён BND, установленные пакеты и прямые
-зависимости, которые потребуются. Для уже установленных библиотек
-BND проверяет заявленные версии и ABI. Если нужного системного пакета
-ещё нет, проверка продолжится при установке. Подробнее в
-[DEPENDENCIES.md](DEPENDENCIES.md#совместимость-версий-и-abi).
+`bnd remove` removes the application and its desktop launcher. The system
+package manager continues to manage shared libraries. To install a newer
+version of an app, remove the installed package and install the new archive.
 
-## Формат пакета
+## Package format
 
-Архив `.bnd` содержит `manifest.json` и каталог `files/`. По умолчанию
-`bnd build` использует XZ. Флаг `--compression` также принимает `zstd`
-и `gzip`.
+A `.bnd` archive starts with `manifest.json` and contains the application
+payload under `files/`. `bnd build` uses XZ by default. To use another
+compressor, pass `--compression zstd` or `--compression gzip`.
 
 ```json
 {
@@ -87,101 +95,100 @@ BND проверяет заявленные версии и ABI. Если нуж
 }
 ```
 
-`entry` и необязательный `icon` считаются относительно `files/`. Для
-`native` файл запуска должен быть исполняемым. Для готового бинарника
-можно указать `architecture`, например `x86_64`. Проверь совместимость
-архитектуры и ABI на целевых системах. В прототипе пока нет проверки
-подписей пакетов и автоматического обновления.
+The `entry` path and optional `icon` path are relative to `files/`. For a
+`native` package, the entry file must be executable. For a prebuilt binary,
+you can specify an `architecture` such as `x86_64`. Check the architecture
+and ABI on the systems you plan to support.
 
-## Контрольная сумма SHA-256
+## SHA-256 checksums
 
 ```sh
 bnd build --checksum example chess.bnd
 bnd verify chess.bnd
-bnd install --dry-run chess.bnd
 ```
 
-`--checksum` создаёт рядом с архивом файл `chess.bnd.sha256`. Если
-такой файл уже существует, пересборка его обновляет. `bnd install`
-и `bnd install --dry-run` автоматически проверяют сумму из этого
-файла, если он лежит рядом. Если сумма отличается, установка прерывается.
-Старые пакеты без отдельного файла по-прежнему можно устанавливать.
+`--checksum` writes `chess.bnd.sha256` next to the archive. Rebuilding the
+archive also updates an existing checksum file. Both `bnd install` and
+`bnd install --dry-run` automatically verify a checksum file when present
+and stop on a mismatch. Archives without a checksum file can still be
+installed.
 
-`bnd checksum chess.bnd` печатает SHA-256. Сумму из доверенного источника
-можно передать напрямую в `bnd verify chess.bnd SHA256` или
-`bnd install --sha256 SHA256 chess.bnd`. Сумма подтверждает совпадение
-байтов с проверенным значением. Подлинность автора требует цифровой подписи.
+`bnd checksum chess.bnd` prints the SHA-256 digest. To supply an expected
+digest from a trusted source, use `bnd verify chess.bnd SHA256` or
+`bnd install --sha256 SHA256 chess.bnd`. A digest checks that the bytes match
+an expected value. Authenticating the publisher requires a digital signature.
 
-## Конвертер DEB, RPM и TAR.XZ
+## Convert DEB, RPM, and TAR.XZ packages
 
-После установки используй `bnd-convert`. Для DEB нужны
-`ar` и, при сжатии Zstandard, `zstd`. Для RPM нужны `rpm` и `rpm2archive`.
-Для поиска библиотек в ELF-файлах нужен `readelf` из `binutils`.
-Конвертер вызывает `bnd` через `PATH`.
+`bnd-convert` calls `bnd` through `PATH`. DEB conversion requires `ar`
+and uses `zstd` for Zstandard-compressed members. RPM conversion requires
+`rpm` and `rpm2archive`. ELF dependency detection uses `readelf` from
+`binutils`.
 
 ```sh
-bnd-convert приложение.deb приложение.bnd
-bnd install приложение.bnd
+bnd-convert --checksum application.deb application.bnd
+bnd install application.bnd
 ```
 
-Для RPM используется та же команда `bnd-convert` с входным файлом `.rpm`.
-Флаг `--checksum` у конвертера создаёт файл `.sha256`.
-
-Готовую сборку приложения для Linux в архиве `.tar.xz` можно упаковать так.
+Use the same command with an `.rpm` input. To convert a prebuilt Linux
+application from a `.tar.xz` archive, run a command like this.
 
 ```sh
 bnd-convert FileZilla_3.72.1_x86_64-linux-gnu.tar.xz filezilla.bnd
 ```
 
-Для `.tar.xz` конвертер берёт версию из имени архива. Версию можно задать
-вручную через `--version`. Если в архиве нет ярлыка, конвертер ищет
-исполняемый файл по имени приложения. Свой путь к файлу запуска можно
-передать через `--entry`.
+For `.tar.xz` inputs, the converter reads the version from the archive name.
+Pass `--version` to specify it explicitly. If a tarball has no desktop
+entry, the converter looks for an executable matching the application name.
 
-Конвертер переносит название, исполняемый файл и иконку из ярлыка.
-Если в пакете несколько ярлыков, он выбирает единственный видимый.
-`--desktop` позволяет выбрать ярлык вручную, а `--entry` — указать файл запуска.
-Конвертер берёт зависимости из готового профиля приложения или из `Depends`
-и `Pre-Depends` в DEB либо `Requires` в RPM. Для альтернатив выбирает первую
-с соответствием в каталоге BND. Если список пуст, читает зависимости ELF
-через `readelf` и исключает библиотеки, которые входят в сам пакет.
-Для `.tar.xz` конвертер сразу ищет зависимости по ELF. Список алиасов
-доступен через `bnd deps --aliases`.
+The converter reads the app name, executable, and icon from its desktop
+entry. If several desktop entries exist, it uses the one visible entry
+when there is exactly one. Use `--desktop` to select an entry manually or
+`--entry` to set the executable path.
 
-`bnd install` устанавливает по манифесту доступные пакеты целевого
-дистрибутива. Требования без соответствия конвертер выводит в терминал.
-Оригинальные требования, включая ограничения версий, сохраняются в
-`source_dependencies`. `--deps` задаёт свой список, а `--no-dependencies`
-оставляет список пустым. Скрипты установки и удаления исходного пакета
-конвертер не вызывает.
+The converter uses application profiles or reads DEB `Depends` and
+`Pre-Depends` fields or RPM `Requires`. For alternatives, it selects the
+first match in the BND catalog. If the resulting list is empty, the
+converter looks up ELF dependencies with `readelf` and excludes libraries
+bundled with the application. For `.tar.xz` inputs, it scans ELF files
+directly. Run `bnd deps --aliases` to see recognized names.
 
-## Центры приложений
+During installation, BND resolves manifest dependencies for the target
+distribution. The converter reports unmatched requirements and preserves
+the original requirements, including version constraints, in
+`source_dependencies`. Use `--deps` to override the dependency list or
+`--no-dependencies` to leave it empty. Conversion skips the source package's
+installation and removal scripts.
 
-Чтобы вместе с BND установить оба плагина, запусти:
+## Desktop integration
+
+| App center | Installer flag | Guide |
+| --- | --- | --- |
+| GNOME Software 48 or later | `--gnome-software` | [GNOME Software](gnome-software/README.md) |
+| KDE Discover on Plasma 6 | `--kde-discover` | [KDE Discover](kde-discover/README.md) |
+
+Use the flags individually or together. The installer builds the plugins
+as your regular user and requests system privileges to copy them into the
+plugin directories.
 
 ```sh
 ./install.sh --gnome-software --kde-discover
 ```
 
-Флаги можно указывать по отдельности. GNOME Software берёт каталог плагинов
-из `pkg-config`, а Discover — из Qt 6. Установщик собирает модули от имени
-текущего пользователя и запрашивает системные права для копирования.
+GNOME Software discovers its plugin directory through pkg-config. Discover
+uses the Qt 6 plugin directory. Both plugins look for `bnd` in
+`~/.local/bin`, then in `PATH`. Both can open local BND packages and show
+installed apps. Installations use the checksum file when available.
 
-- [GNOME Software 48+](gnome-software/README.md) открывает локальные BND,
-  показывает установленные приложения и их карточки.
-- [KDE Discover (Plasma 6)](kde-discover/README.md) открывает локальные BND через
-  экспериментальный бэкенд. На Fedora и Debian установщик может получить
-  исходники установленной версии Discover. Для своих исходников используй
-  `--discover-source КАТАЛОГ`, для готового модуля — `--discover-plugin ФАЙЛ`.
-
-Оба плагина используют `bnd` из `~/.local/bin` или `PATH`. При установке
-`bnd` автоматически проверяет `.bnd.sha256`, если файл лежит рядом с архивом.
+The installer can fetch the matching Discover sources on Fedora and
+Debian. To provide sources or a prebuilt backend for your Discover version,
+use `--discover-source DIRECTORY` or `--discover-plugin FILE` respectively.
 
 ### NixOS
 
-Добавь оверлей из этого репозитория в конфигурацию NixOS и укажи центр
-приложений, который используешь. Он будет собран вместе с плагином и получит
-путь к BND из Nix Store.
+Add the repository's overlay to your NixOS configuration and select your app
+center. The overlay builds it with the BND plugin and uses the CLI from the
+Nix Store.
 
 ```nix
 { pkgs, ... }:
@@ -191,6 +198,4 @@ bnd-convert FileZilla_3.72.1_x86_64-linux-gnu.tar.xz filezilla.bnd
 }
 ```
 
-Для Plasma укажи `plasma6Packages.discover` вместо `gnome-software`.
-
-[Подготовка BND для Fedora](FEDORA-PACKAGING.md)
+Use `plasma6Packages.discover` for Plasma.

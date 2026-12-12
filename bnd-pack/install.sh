@@ -78,7 +78,8 @@ esac
 family=
 for name in "$ID" $ID_LIKE; do
     case "$name" in
-        fedora|debian|arch|void|opensuse|alpine|solus|nixos) family=$name ;;
+        fedora|debian|arch|void|opensuse|alpine|solus|nixos|altlinux|gentoo) family=$name ;;
+        alt) family=altlinux ;;
         ubuntu|linuxmint|pop) family=debian ;;
         manjaro|endeavouros|cachyos) family=arch ;;
         opensuse-leap|opensuse-tumbleweed|opensuse-slowroll) family=opensuse ;;
@@ -145,6 +146,13 @@ if [ "$skip_deps" = false ]; then
         alpine)
             install_packages apk add build-base pkgconf json-glib-dev libarchive-dev \
                 tar gzip xz zstd python3 ;;
+        altlinux)
+            install_packages apt-get update
+            install_packages apt-get install gcc-c++ make pkg-config libjson-glib-devel \
+                libarchive-devel binutils tar gzip xz zstd python3 ;;
+        gentoo)
+            install_packages emerge --oneshot virtual/pkgconfig dev-libs/json-glib \
+                'app-arch/libarchive[lzma,zstd]' app-arch/zstd ;;
         solus)
             install_packages eopkg install -c system.devel
             install_packages eopkg install json-glib-devel libarchive-devel tar gzip xz zstd ;;

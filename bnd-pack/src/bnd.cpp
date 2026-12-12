@@ -503,6 +503,7 @@ void checked_command(const Strings &arguments) {
 struct Backend {
     Strings command;
     std::map<std::string, Strings> packages;
+    bool apt_rpm = false;
 };
 
 constexpr std::array<std::string_view, 8> families = {
@@ -734,6 +735,101 @@ const std::map<std::string, Backend> &system_backends() {
             {"egl:core", {"libglvnd"}}, {"gles:core", {"libglvnd"}},
             {"ca-certificates:core", {"ca-certificates"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
         }}},
+        {"altlinux", {{"apt-get", "install"}, {
+            {"glibc:core", {"glibc-core"}},
+            {"libstdc++:core", {"libstdc++6"}},
+            {"libgcc:core", {"libgcc1"}},
+            {"qt5:core", {"libqt5-core"}},
+            {"qt5:widgets", {"libqt5-widgets"}},
+            {"qt5:network", {"libqt5-network"}},
+            {"qt5:svg", {"libqt5-svg"}},
+            {"qt6:core", {"libqt6-core"}},
+            {"qt6:widgets", {"libqt6-widgets"}},
+            {"qt6:network", {"libqt6-network"}},
+            {"qt6:svg", {"libqt6-svg"}},
+            {"gtk2:core", {"libgtk+2"}},
+            {"gtk3:core", {"libgtk+3"}},
+            {"gtk4:core", {"libgtk4"}},
+            {"glib:core", {"libglib2"}},
+            {"gio:cli", {"glib2"}},
+            {"curl:core", {"libcurl"}},
+            {"sqlite:core", {"libsqlite3"}},
+            {"zlib:core", {"zlib"}},
+            {"zstd:core", {"libzstd"}},
+            {"libpng:core", {"libpng16"}},
+            {"freetype:core", {"libfreetype"}},
+            {"fontconfig:core", {"libfontconfig"}},
+            {"dbus:core", {"libdbus"}},
+            {"alsa:core", {"libalsa"}},
+            {"drm:core", {"libdrm"}},
+            {"x11:core", {"libX11"}},
+            {"xcb:core", {"libxcb"}},
+            {"xcb:dri3", {"libxcb"}},
+            {"cairo:core", {"libcairo"}},
+            {"pango:core", {"libpango"}},
+            {"pango:cairo", {"libpango"}},
+            {"pango:ft2", {"libpango"}},
+            {"xdg-utils:core", {"xdg-utils"}},
+            {"ca-certificates:core", {"ca-certificates"}}
+        }, true}},
+        {"gentoo", {{"emerge", "--oneshot"}, {
+            {"glibc:core", {"sys-libs/glibc"}},
+            {"libstdc++:core", {"sys-devel/gcc"}},
+            {"libgcc:core", {"sys-devel/gcc"}},
+            {"libatomic:core", {"sys-devel/gcc"}},
+            {"libxcrypt:compat", {"sys-libs/libxcrypt"}},
+            {"qt6:core", {"dev-qt/qtbase:6"}},
+            {"qt6:widgets", {"dev-qt/qtbase:6[gui,widgets]"}},
+            {"qt6:network", {"dev-qt/qtbase:6[network]"}},
+            {"qt6:svg", {"dev-qt/qtsvg:6"}},
+            {"gtk3:core", {"x11-libs/gtk+:3"}},
+            {"gtk4:core", {"gui-libs/gtk:4"}},
+            {"gdk-pixbuf:core", {"x11-libs/gdk-pixbuf"}},
+            {"glib:core", {"dev-libs/glib:2"}},
+            {"gio:cli", {"dev-libs/glib:2"}},
+            {"openssl:core", {"dev-libs/openssl"}},
+            {"curl:core", {"net-misc/curl"}},
+            {"sqlite:core", {"dev-db/sqlite:3"}},
+            {"zlib:core", {"sys-libs/zlib"}},
+            {"zstd:core", {"app-arch/zstd"}},
+            {"libpng:core", {"media-libs/libpng"}},
+            {"freetype:core", {"media-libs/freetype"}},
+            {"fontconfig:core", {"media-libs/fontconfig"}},
+            {"dbus:core", {"sys-apps/dbus"}},
+            {"alsa:core", {"media-libs/alsa-lib"}},
+            {"pulseaudio:core", {"media-libs/libpulse"}},
+            {"pipewire:core", {"media-video/pipewire"}},
+            {"vulkan:core", {"media-libs/vulkan-loader"}},
+            {"opengl:core", {"media-libs/libglvnd"}},
+            {"egl:core", {"media-libs/libglvnd"}},
+            {"gles:core", {"media-libs/libglvnd"}},
+            {"libnotify:core", {"x11-libs/libnotify"}},
+            {"nss:core", {"dev-libs/nss"}},
+            {"nspr:core", {"dev-libs/nspr"}},
+            {"xdg-utils:core", {"x11-misc/xdg-utils"}},
+            {"atspi:core", {"app-accessibility/at-spi2-core"}},
+            {"drm:core", {"x11-libs/libdrm"}},
+            {"xcb:core", {"x11-libs/libxcb"}},
+            {"xcb:dri3", {"x11-libs/libxcb"}},
+            {"x11:core", {"x11-libs/libX11"}},
+            {"libsm:core", {"x11-libs/libSM"}},
+            {"xcomposite:core", {"x11-libs/libXcomposite"}},
+            {"xdamage:core", {"x11-libs/libXdamage"}},
+            {"xext:core", {"x11-libs/libXext"}},
+            {"xfixes:core", {"x11-libs/libXfixes"}},
+            {"xrandr:core", {"x11-libs/libXrandr"}},
+            {"xkbcommon:core", {"x11-libs/libxkbcommon"}},
+            {"xtst:core", {"x11-libs/libXtst"}},
+            {"cairo:core", {"x11-libs/cairo"}},
+            {"cups:core", {"net-print/cups"}},
+            {"expat:core", {"dev-libs/expat"}},
+            {"pango:core", {"x11-libs/pango"}},
+            {"pango:cairo", {"x11-libs/pango"}},
+            {"pango:ft2", {"x11-libs/pango"}},
+            {"libsecret:core", {"app-crypt/libsecret"}},
+            {"uuid:core", {"sys-apps/util-linux"}},
+            {"ca-certificates:core", {"app-misc/ca-certificates"}}
+        }}},
         {"nixos", {{"nix-build"}, {
             {"atk:core", {"at-spi2-core"}},
             {"egl:core", {"libglvnd"}}, {"gles:core", {"libglvnd"}},
@@ -746,11 +842,14 @@ const std::map<std::string, Backend> &system_backends() {
 Backend system_backend(std::string_view os_release = "/etc/os-release") {
     const auto &backends = system_backends();
     static const std::map<std::string, std::string> aliases = {
+        {"alt", "altlinux"},
         {"ubuntu", "debian"}, {"linuxmint", "debian"}, {"pop", "debian"},
         {"manjaro", "arch"}, {"endeavouros", "arch"}, {"cachyos", "arch"},
         {"opensuse-tumbleweed", "opensuse"}, {"opensuse-leap", "opensuse"}, {"opensuse-slowroll", "opensuse"}
     };
     std::ifstream os{fs::path(os_release)};
+    if (!os && os_release == "/etc/os-release") os.open("/usr/lib/os-release");
+    if (!os) fail("не удалось прочитать os-release");
     std::string id, similar, version, line;
     while (std::getline(os, line)) {
         const auto split = line.find('=');
@@ -778,7 +877,7 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
             ((id == "ubuntu" || id == "pop") && release > 0 && release < 24) ||
             (id == "linuxmint" && release > 0 && release < 22);
         for (const auto &dependency : runtime_catalog) {
-            if (!dependency.packages[column]) continue;
+            if (column == families.size() || !dependency.packages[column]) continue;
             std::string package = dependency.packages[column];
             if (name == "fedora" && release > 0 && release < 45 && package == "openssl3-libs")
                 package = "openssl-libs";
@@ -791,10 +890,14 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
                 package.resize(package.size() - 3);
         }
         for (const std::string qt : {"qt5", "qt6"}) {
-            backend.packages.emplace(qt + ":lite", backend.packages.at(qt + ":widgets"));
-            auto base = backend.packages.at(qt + ":widgets");
+            const auto widgets = backend.packages.find(qt + ":widgets");
+            if (widgets == backend.packages.end()) continue;
+            backend.packages.emplace(qt + ":lite", widgets->second);
+            auto base = widgets->second;
             const auto append = [&](const char *part) {
-                for (const auto &package : backend.packages.at(qt + part))
+                const auto component = backend.packages.find(qt + part);
+                if (component == backend.packages.end()) return;
+                for (const auto &package : component->second)
                     if (std::ranges::find(base, package) == base.end()) base.push_back(package);
             };
             append(":network");
@@ -803,11 +906,11 @@ Backend system_backend(std::string_view os_release = "/etc/os-release") {
             backend.packages.emplace(qt + ":meta", std::move(base));
         }
 #ifndef __GLIBC__
-        if (name == "void") {
+        if (name == "void" || name == "gentoo") {
             backend.packages.erase("glibc:core");
             backend.packages.erase("libxcrypt:compat");
             backend.packages.erase("localsend:runtime");
-            backend.packages.emplace("musl:core", Strings{"musl"});
+            backend.packages.emplace("musl:core", Strings{name == "gentoo" ? "sys-libs/musl" : "musl"});
         }
 #endif
         if (auto runtime = backend.packages.find("localsend:runtime"); runtime != backend.packages.end()) {
@@ -1005,6 +1108,12 @@ struct DependencyPlan {
     std::map<std::string, Strings> mappings;
     Strings compatibility, pending_checks;
     bool chess = false;
+    bool apt_rpm = false;
+
+    std::string_view query_manager() const {
+        if (apt_rpm) return "apt-rpm";
+        return command.front();
+    }
 };
 
 std::optional<int> query_packages(const Strings &args, gchar **output = nullptr) {
@@ -1019,6 +1128,10 @@ std::optional<int> query_packages(const Strings &args, gchar **output = nullptr)
     return WEXITSTATUS(status);
 }
 
+bool rpm_backend(std::string_view manager) {
+    return manager == "dnf" || manager == "zypper" || manager == "apt-rpm";
+}
+
 std::optional<bool> package_installed(std::string_view manager, const std::string &package) {
     if (manager == "apt-get") {
         g_autofree gchar *output = nullptr;
@@ -1029,9 +1142,10 @@ std::optional<bool> package_installed(std::string_view manager, const std::strin
     }
 
     Strings query;
-    if (manager == "dnf" || manager == "zypper") query = {"/usr/bin/rpm", "-q", "--", package};
+    if (rpm_backend(manager)) query = {"/usr/bin/rpm", "-q", "--", package};
     else if (manager == "pacman") query = {"pacman", "-Q", "--", package};
     else if (manager == "xbps-install") query = {"xbps-query", "-p", "pkgver", package};
+    else if (manager == "emerge") query = {"portageq", "has_version", "/", package};
     else if (manager == "apk") query = {"apk", "info", "--installed", package};
     else return std::nullopt;
 
@@ -1047,12 +1161,9 @@ std::string query_output(const Strings &args) {
     return g_strstrip(output);
 }
 
-bool rpm_backend(std::string_view manager) {
-    return manager == "dnf" || manager == "zypper";
-}
-
 bool supports_compatibility(std::string_view manager) {
-    return rpm_backend(manager) || manager == "apt-get" || manager == "pacman" || manager == "xbps-install";
+    return rpm_backend(manager) || manager == "apt-get" || manager == "pacman" ||
+        manager == "xbps-install" || manager == "emerge";
 }
 
 std::string installed_version(std::string_view manager, const std::string &package) {
@@ -1076,6 +1187,11 @@ std::string installed_version(std::string_view manager, const std::string &packa
         std::string name, version;
         if (result >> name >> version && name == package) return version;
         return {};
+    }
+    if (manager == "emerge") {
+        const auto installed = query_output({"portageq", "best_version", "/", package});
+        const auto prefix = package.substr(0, package.find_first_of(":[")) + '-';
+        return installed.starts_with(prefix) ? installed.substr(prefix.size()) : std::string{};
     }
     const auto release = query_output({"xbps-query", "-p", "pkgver", package});
     const auto prefix = package + '-';
@@ -1115,7 +1231,11 @@ Strings package_paths(std::string_view manager, const std::string &package) {
     if (rpm_backend(manager)) args = {"/usr/bin/rpm", "-ql", "--", package};
     else if (manager == "apt-get") args = {"dpkg-query", "-L", "--", package};
     else if (manager == "pacman") args = {"pacman", "-Qql", "--", package};
-    else args = {"xbps-query", "-f", package};
+    else if (manager == "emerge") {
+        const auto installed = query_output({"portageq", "best_version", "/", package});
+        if (installed.empty()) return {};
+        args = {"portageq", "contents", "/", installed};
+    } else args = {"xbps-query", "-f", package};
     std::istringstream listing(query_output(args));
     Strings paths;
     std::string line;
@@ -1160,7 +1280,8 @@ bool library_provides_abi(const fs::path &path, const std::string &soname, const
 }
 
 void check_compatibility(const Dependency &dependency, const Strings &packages, DependencyPlan &plan) {
-    if (!supports_compatibility(plan.command.front())) {
+    const auto manager = plan.query_manager();
+    if (!supports_compatibility(manager)) {
         plan.errors.push_back(dependency.name + ": проверка версий и ABI пока недоступна для " + plan.command.front());
         return;
     }
@@ -1181,7 +1302,7 @@ void check_compatibility(const Dependency &dependency, const Strings &packages, 
             continue;
         }
         if (!dependency.min_version.empty()) {
-            const auto version = installed_version(plan.command.front(), package);
+            const auto version = installed_version(manager, package);
             const auto meets = version_at_least(version, dependency.min_version);
             const auto requirement = package + " >= " + dependency.min_version;
             if (!meets) plan.errors.push_back(dependency.name + ": не удалось определить версию для " + requirement);
@@ -1190,7 +1311,7 @@ void check_compatibility(const Dependency &dependency, const Strings &packages, 
             else plan.compatibility.push_back(requirement + " (установлена " + version + ")");
         }
         if (!dependency.abi.empty()) {
-            auto files = package_paths(plan.command.front(), package);
+            auto files = package_paths(manager, package);
             paths.insert(paths.end(), std::make_move_iterator(files.begin()), std::make_move_iterator(files.end()));
         }
     }
@@ -1216,7 +1337,8 @@ DependencyPlan plan_dependencies(const Manifest &manifest, const fs::path &base)
     if (manifest.dependencies.empty()) return plan;
     const auto backend = system_backend();
     plan.command = backend.command;
-    const auto &manager = plan.command.front();
+    plan.apt_rpm = backend.apt_rpm;
+    const auto manager = plan.query_manager();
     std::set<std::string> seen_dependencies, seen_packages;
     std::vector<std::pair<const Dependency *, const Strings *>> constraints;
     Strings packages;
@@ -1322,8 +1444,10 @@ Strings graphical_install_command(const Strings &command) {
     Strings args = {"/usr/bin/pkexec", "--disable-internal-agent", executable.string()};
     if (manager == "zypper") args.push_back("--non-interactive");
     else if (manager == "eopkg") args.push_back("--yes-all");
+    else if (manager == "emerge") args.push_back("--ask=n");
     args.insert(args.end(), command.begin() + 1, command.end());
-    if (manager == "dnf" || manager == "apt-get") args.push_back("--assume-yes");
+    if (manager == "dnf") args.push_back("--assume-yes");
+    else if (manager == "apt-get") args.push_back("-y");
     else if (manager == "pacman") args.push_back("--noconfirm");
     else if (manager == "xbps-install") args.push_back("-y");
     return args;
@@ -1524,7 +1648,7 @@ void help() {
                  "  bnd deps [ИМЯ | --aliases | --catalog]\n"
                  "  bnd install [--dry-run | --gui] [--sha256 SHA256] ПАКЕТ.bnd\n"
                  "  bnd run ID\n"
-                 "  bnd remove ID\n";
+                 "  bnd remove ID\n"
                  "  bnd list\n"
                  "  bnd info ID\n";
 }
