@@ -1328,7 +1328,6 @@ Strings graphical_install_command(const Strings &command) {
     else if (manager == "xbps-install") args.push_back("-y");
     return args;
 }
-
 bool install_dependencies(const Manifest &manifest, const fs::path &base, bool gui) {
     auto plan = plan_dependencies(manifest, base);
     if (!plan.errors.empty()) fail(plan.errors.front());
@@ -1494,7 +1493,28 @@ void launch(const fs::path &base, const std::string &id) {
     execv(argv.front(), argv.data());
     system_fail(program);
 }
+std::optional<Manifest> installed_manifest(const fs::path &app) {
+    if (!fs::is_directory(fs::symlink_status(app))) return std::nullopt;
 
+    const auto id = app.filename().string();
+    const auto metadata = app / ".bnd-manifest.json";
+    if (fs::exists(fs::symlink_status(metadata))) {
+        auto manifest = parse_manifest(read_manifest_file(metadata));
+        if (manifest.id != id) fail("идентификатор пакета не совпадает с именем каталога");
+        return manifest;
+    }
+
+    if (id == "bnd-chess" && fs::is_regular_file(app / "chess_app.py")) {
+        Manifest manifest;
+        manifest.id = id;
+        manifest.name = "BND Chess";
+        manifest.version = "неизвестна";
+        manifest.kind = "python";
+        manifest.entry = "chess_app.py";
+        return manifest;
+    }
+    return std::nullopt;
+}
 void help() {
     std::cout << "Использование:\n"
                  "  bnd build [--checksum] [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd\n"
@@ -1505,6 +1525,8 @@ void help() {
                  "  bnd install [--dry-run | --gui] [--sha256 SHA256] ПАКЕТ.bnd\n"
                  "  bnd run ID\n"
                  "  bnd remove ID\n";
+                 "  bnd list\n"
+                 "  bnd info ID\n";
 }
 
 void run(const Strings &args) {
@@ -1612,6 +1634,51 @@ void run(const Strings &args) {
     const auto base = data_home();
     const auto apps = base / "bnd/apps";
     const auto locks = base / "bnd/locks";
+     if (action == "list") {
+        if (args.size() != 1) fail("использование: bnd list");
+
+        std::vector<fs::path> packages;
+        if (fs::exists(apps)) {
+            for (const auto &entry : fs::directory_iterator(apps)) {
+                if (!entry.path().filename().string().starts_with('.'))
+                    packages.push_back(entry.path());
+            }
+        }
+        std::ranges::sort(packages);
+
+        bool found = false;
+        for (const auto &app : packages) {
+            try {
+                const auto manifest = installed_manifest(app);
+                if (!manifest) continue;
+                std::cout << manifest->id << '\t' << manifest->version
+                          << '\t' << manifest->name << '\n';
+                found = true;
+            } catch (const std::runtime_error &error) {
+                std::cerr << "bnd: " << app.filename().string() << ": " << error.what() << '\n';
+            }
+        }
+        if (!found) std::cout << "Нет пакетов для отображения.\n";
+        return;
+    }
+
+    if (action == "info") {
+        if (args.size() != 2) fail("использование: bnd info ID");
+
+        const auto id = package_id(args[1]);
+        const auto app = apps / id;
+        const auto manifest = installed_manifest(app);
+        if (!manifest) fail("пакет не установлен: " + id);
+
+        std::cout << "ID: " << manifest->id << '\n'
+                  << "Название: " << manifest->name << '\n'
+                  << "Версия: " << manifest->version << '\n'
+                  << "Тип: " << manifest->kind << '\n'
+                  << "Каталог: " << app.string() << '\n'
+                  << "Файл запуска: " << (app / manifest->entry).string() << '\n';
+        return;
+    }
+
     if (action == "inspect" || action == "run" || action == "remove") {
         if (args.size() != 2) fail("ожидается один аргумент для " + action);
         if (action == "inspect") {
