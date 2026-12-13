@@ -12,7 +12,7 @@ jobs:
   build:
     name: ${{ matrix.distro }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -41,18 +41,6 @@ jobs:
               xbps-install -Syu
               xbps-install -y gcc make pkg-config json-glib-devel libarchive-devel \
                 binutils tar gzip xz zstd python3
-          - distro: ALT Linux
-            image: alt:p11
-            setup: |
-              apt-get update
-              apt-get install -y gcc-c++ make pkg-config libjson-glib-devel \
-                libarchive-devel binutils tar gzip xz zstd python3
-          - distro: Gentoo
-            image: gentoo/stage3:amd64-openrc
-            setup: |
-              emerge-webrsync
-              emerge --oneshot --getbinpkg virtual/pkgconfig dev-libs/json-glib \
-                'app-arch/libarchive[lzma,zstd]' app-arch/zstd
           - distro: openSUSE
             image: opensuse/tumbleweed:latest
             setup: |
@@ -70,6 +58,18 @@ jobs:
             setup: |
               eopkg update-repo
               eopkg install -y libjson-glib-devel libarchive-devel binutils tar gzip xz zstd
+          - distro: ALT Linux
+            image: alt:p11
+            setup: |
+              apt-get update
+              apt-get install -y gcc-c++ make pkg-config libjson-glib-devel \
+                libarchive-devel binutils tar gzip xz zstd python3
+          - distro: Gentoo
+            image: gentoo/stage3:amd64-openrc
+            setup: |
+              emerge-webrsync
+              emerge --oneshot --getbinpkg virtual/pkgconfig dev-libs/json-glib \
+                'app-arch/libarchive[lzma,zstd]' app-arch/zstd
           - distro: NixOS
             # https://nix.dev/manual/nix/2.34/installation/installing-docker
             image: nixos/nix:latest
@@ -86,6 +86,7 @@ jobs:
           BND_IMAGE: ${{ matrix.image }}
           BND_SETUP: ${{ matrix.setup }}
         run: |
+          printf 'BND source commit: %s\n' "$(git rev-parse HEAD)"
           docker run --rm -i \
             --env BND_DISTRO --env BND_SETUP \
             --volume "$GITHUB_WORKSPACE:/src:ro" \
@@ -105,7 +106,10 @@ jobs:
             xz_command="$xz_store/bin/xz"
             export PATH="$xz_store/bin:$PATH"
           else
-            make install-cli install-converter PREFIX="$work/install"
+            case "$BND_DISTRO" in
+              "ALT Linux"|Gentoo) PREFIX="$work/install" ./install.sh --skip-deps ;;
+              *) make install-cli install-converter PREFIX="$work/install" ;;
+            esac
           fi
           export PATH="$work/install/bin:$PATH"
           export XDG_DATA_HOME="$work/data"
@@ -136,4 +140,41 @@ jobs:
           bnd install "$bundle"
           test "$(bnd run bnd-ci)" = 'BND CI OK'
           bnd remove bnd-ci
+
+          if [ "$BND_DISTRO" = Debian ]; then
+            auto="$work/auto"
+            mkdir -p "$auto/files/bin" "$auto/files/lib"
+            printf '%s\n' 'int widgets(void) { return 1; }' > "$work/widgets.c"
+            printf '%s\n' 'int gui(void) { return 2; }' > "$work/gui.c"
+            cc -shared -fPIC -Wl,-soname,libQt6Widgets.so.6 \
+              -o "$work/libQt6Widgets.so.6" "$work/widgets.c"
+            cc -shared -fPIC -Wl,-soname,libQt6Gui.so.6 \
+              -o "$auto/files/lib/libQt6Gui.so.6" "$work/gui.c"
+            printf '%s\n' 'int widgets(void); int gui(void); int main(void) { return widgets() + gui(); }' > "$work/auto.c"
+            cc -o "$auto/files/bin/auto" "$work/auto.c" \
+              "$work/libQt6Widgets.so.6" "$auto/files/lib/libQt6Gui.so.6"
+            cat > "$auto/manifest.json" <<'MANIFEST'
+          {"id":"bnd-auto-ci","name":"BND Auto CI","version":"1","kind":"native","entry":"bin/auto","dependencies":[]}
+          MANIFEST
+            bnd build --auto-deps "$auto" "$work/bnd-auto-ci.bnd"
+            bnd inspect "$work/bnd-auto-ci.bnd" | python3 -c \
+              'import json, sys; assert set(json.load(sys.stdin)["dependencies"]) == {"glibc:core", "qt6:widgets"}'
+          fi
+
+          case "$BND_DISTRO" in
+            "ALT Linux") glibc_package=glibc-core; manager='apt-get install' ;;
+            Gentoo) glibc_package=sys-libs/glibc; manager='emerge --oneshot' ;;
+          esac
+          if [ -n "${glibc_package:-}" ]; then
+            test "$(bnd deps glibc:core)" = "glibc:core: $glibc_package"
+            cat > "$work/sample/manifest.json" <<'MANIFEST'
+          {"id":"bnd-ci","name":"BND CI","version":"1.0","kind":"native","entry":"bin/bnd-ci","dependencies":[{"name":"glibc:core","min_version":"2.17","abi":{"libc.so.6":[]}}]}
+          MANIFEST
+            bnd build "$work/sample" "$work/bnd-deps-ci.bnd"
+            bnd install --dry-run "$work/bnd-deps-ci.bnd" > "$work/plan"
+            cat "$work/plan"
+            grep -Fx "Пакетный менеджер: $manager" "$work/plan"
+            grep -Fx "Уже установлены: $glibc_package" "$work/plan"
+            grep -F 'Совместимость подтверждена: glibc:core: ABI libc.so.6' "$work/plan"
+          fi
           CI
