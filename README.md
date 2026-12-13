@@ -14,7 +14,7 @@ from the project directory as your regular user.
 ```sh
 git clone https://github.com/klodpilnevozduh/bnd-pack.git
 cd bnd-pack
-./install.sh
+sh ./install.sh
 ```
 
 The installer detects the distribution from `os-release`, installs build
