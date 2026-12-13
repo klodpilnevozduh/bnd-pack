@@ -107,7 +107,7 @@ jobs:
             export PATH="$xz_store/bin:$PATH"
           else
             case "$BND_DISTRO" in
-              "ALT Linux"|Gentoo) PREFIX="$work/install" ./install.sh --skip-deps ;;
+              "ALT Linux"|Gentoo) PREFIX="$work/install" sh ./install.sh --skip-deps ;;
               *) make install-cli install-converter PREFIX="$work/install" ;;
             esac
           fi
