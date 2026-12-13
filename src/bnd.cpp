@@ -1,4 +1,5 @@
 #include "archive_api.hpp"
+#include "dependencies.hpp"
 
 #include <json-glib/json-glib.h>
 
@@ -500,582 +501,6 @@ void checked_command(const Strings &arguments) {
     if (status) fail(arguments.front() + " завершился с кодом " + std::to_string(status));
 }
 
-struct Backend {
-    Strings command;
-    std::map<std::string, Strings> packages;
-    bool apt_rpm = false;
-};
-
-constexpr std::array<std::string_view, 8> families = {
-    "fedora", "debian", "arch", "void", "opensuse", "alpine", "solus", "nixos"
-};
-
-struct RuntimeDependency {
-    const char *name;
-    std::array<const char *, families.size()> packages;
-};
-
-constexpr RuntimeDependency runtime_catalog[] = {
-    //                              Fedora                  Debian 13+           Arch               Void
-    //                              openSUSE                Alpine               Solus              NixOS
-    {"glibc:core",      {"glibc",                 "libc6",               "glibc",          "glibc",
-                        "glibc",                nullptr,               "glibc",           "glibc"}},
-    {"libstdc++:core",   {"libstdc++",             "libstdc++6",          "libstdc++",       "libstdc++",
-                        "libstdc++6",           "libstdc++",            "libstdc++",        "stdenv.cc.cc.lib"}},
-    {"libgcc:core",      {"libgcc",                "libgcc-s1",           "libgcc",          "libgcc",
-                        "libgcc_s1",            "libgcc",               "libgcc",          "stdenv.cc.cc.lib"}},
-    {"libatomic:core",  {"libatomic",             "libatomic1",          "libatomic",      "libatomic",
-                        "libatomic1",            "libatomic",           "libgcc",         "stdenv.cc.cc.lib"}},
-    {"libxcrypt:compat", {"libxcrypt-compat",      "libcrypt1",           "libxcrypt-compat", "libxcrypt-compat",
-                        "libcrypt1",             nullptr,              "libxcrypt-compat", "libxcrypt-legacy"}},
-    {"qt5:core",        {"qt5-qtbase",            "libqt5core5t64",       "qt5-base",       "qt5-core",
-                        "libQt5Core5",          "qt5-qtbase",          "qt5-base",        "qt5.qtbase"}},
-    {"qt6:core",        {"qt6-qtbase",            "libqt6core6t64",       "qt6-base",       "qt6-core",
-                        "libQt6Core6",          "qt6-qtbase",          "qt6-base",        "qt6.qtbase"}},
-    {"qt5:widgets",     {"qt5-qtbase-gui",        "libqt5widgets5t64",    "qt5-base",       "qt5-widgets",
-                        "libQt5Widgets5",       "qt5-qtbase-x11",      "qt5-base",        "qt5.qtbase"}},
-    {"qt6:widgets",     {"qt6-qtbase-gui",        "libqt6widgets6",       "qt6-base",       "qt6-widgets",
-                        "libQt6Widgets6",       "qt6-qtbase-x11",      "qt6-base",        "qt6.qtbase"}},
-    {"qt5:svg",         {"qt5-qtsvg",             "libqt5svg5",           "qt5-svg",        "qt5-svg",
-                        "libQt5Svg5",           "qt5-qtsvg",           "qt5-svg",         "qt5.qtsvg"}},
-    {"qt6:svg",         {"qt6-qtsvg",             "libqt6svg6",           "qt6-svg",        "qt6-svg",
-                        "libQt6Svg6",           "qt6-qtsvg",           "qt6-svg",         "qt6.qtsvg"}},
-    {"qt5:network",     {"qt5-qtbase",            "libqt5network5t64",    "qt5-base",       "qt5-network",
-                        "libQt5Network5",       "qt5-qtbase",          "qt5-base",        "qt5.qtbase"}},
-    {"qt6:network",     {"qt6-qtbase",            "libqt6network6",       "qt6-base",       "qt6-network",
-                        "libQt6Network6",       "qt6-qtbase",          "qt6-base",        "qt6.qtbase"}},
-    {"gtk2:core",       {"gtk2",                  "libgtk2.0-0t64",       nullptr,          "gtk+",
-                        "libgtk-2_0-0",         "gtk+2.0",              nullptr,          "gtk2"}},
-    {"gtk3:core",       {"gtk3",                  "libgtk-3-0t64",        "gtk3",           "gtk+3",
-                        "libgtk-3-0",           "gtk+3.0",             "gtk3",            "gtk3"}},
-    {"gtk4:core",       {"gtk4",                  "libgtk-4-1",           "gtk4",           "gtk4",
-                        "libgtk-4-1",           "gtk4.0",              "libgtk-4",        "gtk4"}},
-    {"gdk-pixbuf:core", {"gdk-pixbuf2",           "libgdk-pixbuf-2.0-0",  "gdk-pixbuf2",    "gdk-pixbuf",
-                        "libgdk_pixbuf-2_0-0",   "gdk-pixbuf",           "gdk-pixbuf",      "gdk-pixbuf"}},
-    {"glib:core",       {"glib2",                 "libglib2.0-0t64",      "glib2",          "glib",
-                        "libglib-2_0-0",        "glib",                "glib2",           "glib"}},
-    {"openssl:core",    {"openssl3-libs",         "libssl3t64",           "openssl",        "libssl3",
-                        "libopenssl3",          "libssl3",             "openssl",         "openssl"}},
-    {"curl:core",       {"libcurl",               "libcurl4t64",          "curl",           "libcurl",
-                        "libcurl4",             "libcurl",             "curl",            "curl"}},
-    {"sqlite:core",     {"sqlite-libs",           "libsqlite3-0",         "sqlite",         "sqlite",
-                        "libsqlite3-0",         "sqlite-libs",         "sqlite3",         "sqlite"}},
-    {"zlib:core",       {"zlib-ng-compat",        "zlib1g",               "zlib",           "zlib",
-                        "libz1",                "zlib",                "zlib",            "zlib"}},
-    {"zstd:core",       {"libzstd",               "libzstd1",             "zstd",           "libzstd",
-                        "libzstd1",             "zstd-libs",           "zstd",            "zstd"}},
-    {"libpng:core",     {"libpng",                "libpng16-16t64",       "libpng",         "libpng",
-                        "libpng16-16",          "libpng",              "libpng",          "libpng"}},
-    {"freetype:core",   {"freetype",              "libfreetype6",         "freetype2",      "freetype",
-                        "libfreetype6",         "freetype",            "freetype2",       "freetype"}},
-    {"fontconfig:core", {"fontconfig",            "fontconfig",          "fontconfig",     "fontconfig",
-                        "fontconfig",           "fontconfig",          "fontconfig",      "fontconfig"}},
-    {"dbus:core",       {"dbus-libs",             "libdbus-1-3",          "dbus",           "dbus-libs",
-                        "libdbus-1-3",          "dbus-libs",           "dbus",            "dbus"}},
-    {"alsa:core",       {"alsa-lib",              "libasound2t64",        "alsa-lib",       "alsa-lib",
-                        "libasound2",           "alsa-lib",            "alsa-lib",        "alsa-lib"}},
-    {"pulseaudio:core", {"pulseaudio-libs",       "libpulse0",            "libpulse",       "libpulseaudio",
-                        "libpulse0",            "libpulse",            "pulseaudio",      "libpulseaudio"}},
-    {"pipewire:core",   {"pipewire-libs",         "libpipewire-0.3-0t64", "libpipewire",    "libpipewire",
-                        "libpipewire-0_3-0",    "pipewire-libs",       "pipewire",        "pipewire"}},
-    {"vulkan:core",     {"vulkan-loader",         "libvulkan1",           "vulkan-icd-loader", "vulkan-loader",
-                        "libvulkan1",           "vulkan-loader",       "vulkan",          "vulkan-loader"}},
-    {"opengl:core",     {"libglvnd-glx",          "libgl1",               "libglvnd",       "libglvnd",
-                        "libGL1",               "libglvnd-glx",        "libglvnd",        "libglvnd"}},
-    {"libnotify:core",  {"libnotify",             "libnotify4",           nullptr,          nullptr,
-                        "libnotify4",           "libnotify",           "libnotify",       "libnotify"}},
-    {"nss:core",        {"nss",                   "libnss3",              nullptr,          nullptr,
-                        "mozilla-nss",          "nss",                 "nss",             "nss"}},
-    {"xdg-utils:core",  {"xdg-utils",             "xdg-utils",            nullptr,          nullptr,
-                        "xdg-utils",            "xdg-utils",           "xdg-utils",       "xdg-utils"}},
-    {"atspi:core",      {"at-spi2-core",           "libatspi2.0-0t64",     nullptr,          nullptr,
-                        "libatspi0",            "at-spi2-core",        "at-spi2",         "at-spi2-core"}},
-    {"drm:core",        {"libdrm",                "libdrm2",              nullptr,          nullptr,
-                        "libdrm2",              "libdrm",              "libdrm",          "libdrm"}},
-    {"gbm:core",        {"mesa-libgbm",           "libgbm1",              nullptr,          nullptr,
-                        "libgbm1",              "mesa-gbm",            "mesalib",         "libgbm"}},
-    {"xcb:core",        {"libxcb",                "libxcb1",             "libxcb",         "libxcb",
-                        "libxcb1",              "libxcb",              "libxcb",          "libxcb"}},
-    {"xcb:dri3",        {"libxcb",                "libxcb-dri3-0",        nullptr,          nullptr,
-                        "libxcb-dri3-0",        "libxcb",              "libxcb",          "libxcb"}},
-    {"x11:core",        {"libX11",                "libx11-6",            "libx11",         "libX11",
-                        "libX11-6",             "libx11",              "libx11",          "libx11"}},
-    {"libsm:core",      {"libSM",                 "libsm6",              "libsm",          "libSM",
-                        "libSM6",               "libsm",               "libsm",           "libsm"}},
-    {"xcomposite:core", {"libXcomposite",         "libxcomposite1",      "libxcomposite",  "libXcomposite",
-                        "libXcomposite1",       "libxcomposite",       "libxcomposite",   "libxcomposite"}},
-    {"xdamage:core",    {"libXdamage",            "libxdamage1",         "libxdamage",     "libXdamage",
-                        "libXdamage1",          "libxdamage",          "libxdamage",      "libxdamage"}},
-    {"xext:core",       {"libXext",               "libxext6",            "libxext",        "libXext",
-                        "libXext6",             "libxext",             "libxext",         "libxext"}},
-    {"xfixes:core",     {"libXfixes",             "libxfixes3",          "libxfixes",       "libXfixes",
-                        "libXfixes3",           "libxfixes",           "libxfixes",       "libxfixes"}},
-    {"xrandr:core",     {"libXrandr",             "libxrandr2",          "libxrandr",       "libXrandr",
-                        "libXrandr2",           "libxrandr",           "libxrandr",       "libxrandr"}},
-    {"xkbcommon:core",  {"libxkbcommon",          "libxkbcommon0",       "libxkbcommon",   "libxkbcommon",
-                        "libxkbcommon0",        "libxkbcommon",        "libxkbcommon",   "libxkbcommon"}},
-    {"cairo:core",      {"cairo",                 "libcairo2",           "cairo",          "cairo",
-                        "libcairo2",            "cairo",               "cairo",          "cairo"}},
-    {"cups:core",       {"cups-libs",             "libcups2t64",         "libcups",        "libcups",
-                        "libcups2",             "cups-libs",           "cups",           "cups"}},
-    {"expat:core",      {"expat",                 "libexpat1",           "expat",          "expat",
-                        "libexpat1",            "expat",               "expat",          "expat"}},
-    {"nspr:core",       {"nspr",                  "libnspr4",            "nspr",           "nspr",
-                        "mozilla-nspr",         "nspr",                "nspr",           "nspr"}},
-    {"pango:core",      {"pango",                 "libpango-1.0-0",      "pango",          "pango",
-                        "libpango-1_0-0",       "pango",               "pango",          "pango"}},
-    {"pango:cairo",     {"pango",                 "libpangocairo-1.0-0", "pango",          "pango",
-                        "libpango-1_0-0",       "pango",               "pango",          "pango"}},
-    {"pango:ft2",       {"pango",                 "libpangoft2-1.0-0",   "pango",          "pango",
-                        "libpango-1_0-0",       "pango",               "pango",          "pango"}},
-    {"udev:core",       {"systemd-libs",          "libudev1",            "systemd-libs",   "eudev-libudev",
-                        "libudev1",             "eudev-libs",          "systemd",        "udev"}},
-    {"libsecret:core",  {"libsecret",             "libsecret-1-0",        nullptr,          nullptr,
-                        "libsecret-1-0",        "libsecret",           "libsecret",       "libsecret"}},
-    {"gio:cli",         {"glib2",                 "libglib2.0-bin",       nullptr,          nullptr,
-                        "glib2-tools",          "glib",                "glib2",           "glib.bin"}},
-    {"xtst:core",       {"libXtst",               "libxtst6",             nullptr,          nullptr,
-                        "libXtst6",             "libxtst",             "libxtst",         "libxtst"}},
-    {"uuid:core",       {"libuuid",               "libuuid1",             nullptr,          nullptr,
-                        "libuuid1",             "libuuid",             "util-linux",      "util-linux"}},
-    {"xdg-portal:core", {"xdg-desktop-portal",     "xdg-desktop-portal",   nullptr,          nullptr,
-                        "xdg-desktop-portal", "xdg-desktop-portal", "xdg-desktop-portal", "xdg-desktop-portal"}},
-    {"xdg-portal:gtk",  {"xdg-desktop-portal-gtk", "xdg-desktop-portal-gtk", nullptr,        nullptr,
-                        "xdg-desktop-portal-gtk", "xdg-desktop-portal-gtk", "xdg-desktop-portal-gtk", "xdg-desktop-portal-gtk"}},
-};
-
-const std::map<std::string, Backend> &system_backends() {
-    static const Strings freesm_runtime = {"ca-certificates", "fontconfig", "xdg-utils"};
-    static const std::map<std::string, Backend> backends = {
-        {"fedora", {{"dnf", "install"}, {
-            {"freesm:runtime", freesm_runtime},
-            {"ayatana-appindicator:gtk3", {"libayatana-appindicator-gtk3"}},
-            {"ayatana-ido:gtk3", {"libayatana-ido-gtk3"}},
-            {"egl:core", {"libglvnd-egl"}},
-            {"gles:core", {"libglvnd-gles"}},
-            {"xdg-user-dirs:core", {"xdg-user-dirs"}},
-            {"ca-certificates:core", {"ca-certificates"}},
-            {"atk:core", {"atk", "at-spi2-atk"}},
-            {"liberation-fonts:core", {"liberation-fonts-all"}},
-            {"wget:cli", {"wget2-wget"}},
-            {"file:core", {"file"}},
-            {"lsof:core", {"lsof"}},
-            {"xz:cli", {"xz"}},
-            {"zenity:core", {"zenity"}},
-            {"sdl3:core", {"SDL3"}},
-            {"sdl3:i686", {"SDL3.i686"}},
-            {"glibc:i686", {"glibc.i686"}},
-            {"libstdc++:i686", {"libstdc++.i686", "libgcc.i686"}},
-            {"udev:i686", {"systemd-libs.i686"}},
-            {"nss:i686", {"nss.i686"}},
-            {"x11:i686", {"libX11.i686", "libXext.i686", "libXinerama.i686", "libxcb.i686"}},
-            {"xtst:i686", {"libXtst.i686"}},
-            {"drm:i686", {"libdrm.i686"}},
-            {"opengl:i686", {"libglvnd-glx.i686"}},
-            {"vulkan:i686", {"vulkan-loader.i686"}},
-            {"mesa:drivers", {"mesa-dri-drivers", "mesa-vulkan-drivers"}},
-            {"mesa:drivers-i686", {"mesa-dri-drivers.i686", "mesa-vulkan-drivers.i686"}},
-            {"pulseaudio:i686", {"pulseaudio-libs.i686"}},
-            {"pipewire:i686", {"pipewire-libs.i686"}},
-            {"steam:devices", {"steam-devices"}},
-            {"localsend:runtime", {}},
-            {"qt5:desktop", {"python3-qt5"}}, {"qt6:desktop", {"python3-pyqt6"}},
-            {"chess:core", {"python3-pip"}},
-            {"freellmapi:runtime", {"gtk3", "nss", "at-spi2-core", "libXScrnSaver", "libnotify", "libXtst", "libuuid", "xdg-utils"}},
-            {"qbittorrent:runtime", {"qt6-qtbase-gui", "qt6-qtsvg", "rb_libtorrent", "openssl-libs", "zlib-ng-compat"}},
-            {"etcher:runtime", {"alsa-lib", "at-spi2-core", "cairo", "cups-libs", "dbus-libs", "gtk3",
-                "libdrm", "libxkbcommon", "libX11", "libXcomposite", "libXdamage", "libXext", "libXfixes",
-                "libXrandr", "libxcb", "mesa-libgbm", "nspr", "nss", "pango", "polkit", "systemd-libs",
-                "util-linux", "xdg-utils"}}
-        }}},
-        {"debian", {{"apt-get", "install"}, {
-            {"freesm:runtime", freesm_runtime},
-            {"ayatana-appindicator:gtk3", {"libayatana-appindicator3-1"}},
-            {"ayatana-ido:gtk3", {"libayatana-ido3-0.4-0"}},
-            {"egl:core", {"libegl1"}},
-            {"gles:core", {"libgles2"}},
-            {"xdg-user-dirs:core", {"xdg-user-dirs"}},
-            {"ca-certificates:core", {"ca-certificates"}},
-            {"atk:core", {"libatk1.0-0t64", "libatk-bridge2.0-0t64"}},
-            {"liberation-fonts:core", {"fonts-liberation"}},
-            {"wget:cli", {"wget"}},
-            {"localsend:runtime", {}},
-            {"qt5:desktop", {"python3-pyqt5"}}, {"qt6:desktop", {"python3-pyqt6"}}, {"chess:core", {"python3-pip"}}
-        }}},
-        {"arch", {{"pacman", "-S", "--needed"}, {
-            {"freesm:runtime", freesm_runtime},
-            {"atk:core", {"at-spi2-core"}},
-            {"qt5:desktop", {"python-pyqt5"}}, {"qt6:desktop", {"python-pyqt6"}}, {"chess:core", {"python-pip"}}
-        }}},
-        {"void", {{"xbps-install", "-S"}, {
-            {"freesm:runtime", freesm_runtime},
-            {"atk:core", {"atk", "at-spi2-atk"}},
-            {"ayatana-appindicator:gtk3", {"libayatana-appindicator"}},
-            {"ayatana-ido:gtk3", {"ayatana-ido"}},
-            {"egl:core", {"libglvnd"}},
-            {"gles:core", {"libglvnd"}},
-            {"xdg-user-dirs:core", {"xdg-user-dirs"}},
-            {"localsend:runtime", {"libstdc++", "libgcc", "xdg-utils"}},
-            {"qt5:desktop", {"python3-pyqt5"}}, {"qt6:desktop", {"python3-pyqt6"}}, {"chess:core", {"python3-pip"}}
-        }}},
-        {"opensuse", {{"zypper", "install"}, {
-            {"freesm:runtime", freesm_runtime},
-            {"atk:core", {"libatk-1_0-0", "libatk-bridge-2_0-0"}},
-            {"egl:core", {"libEGL1"}}, {"gles:core", {"libGLESv2-2"}},
-            {"ca-certificates:core", {"ca-certificates"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
-        }}},
-        {"alpine", {{"apk", "add"}, {
-            {"musl:core", {"musl"}},
-            {"atk:core", {"libatk-1.0", "libatk-bridge-2.0"}},
-            {"egl:core", {"libglvnd-egl"}}, {"gles:core", {"libglvnd-gles"}},
-            {"ca-certificates:core", {"ca-certificates"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
-        }}},
-        {"solus", {{"eopkg", "install"}, {
-            {"freesm:runtime", freesm_runtime},
-            {"egl:core", {"libglvnd"}}, {"gles:core", {"libglvnd"}},
-            {"ca-certificates:core", {"ca-certificates"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
-        }}},
-        {"altlinux", {{"apt-get", "install"}, {
-            {"glibc:core", {"glibc-core"}},
-            {"libstdc++:core", {"libstdc++6"}},
-            {"libgcc:core", {"libgcc1"}},
-            {"qt5:core", {"libqt5-core"}},
-            {"qt5:widgets", {"libqt5-widgets"}},
-            {"qt5:network", {"libqt5-network"}},
-            {"qt5:svg", {"libqt5-svg"}},
-            {"qt6:core", {"libqt6-core"}},
-            {"qt6:widgets", {"libqt6-widgets"}},
-            {"qt6:network", {"libqt6-network"}},
-            {"qt6:svg", {"libqt6-svg"}},
-            {"gtk2:core", {"libgtk+2"}},
-            {"gtk3:core", {"libgtk+3"}},
-            {"gtk4:core", {"libgtk4"}},
-            {"glib:core", {"glib2", "libgio"}},
-            {"gio:cli", {"glib2"}},
-            {"curl:core", {"libcurl"}},
-            {"sqlite:core", {"libsqlite3"}},
-            {"zlib:core", {"zlib"}},
-            {"zstd:core", {"libzstd"}},
-            {"libpng:core", {"libpng16"}},
-            {"freetype:core", {"libfreetype"}},
-            {"fontconfig:core", {"libfontconfig"}},
-            {"dbus:core", {"libdbus"}},
-            {"alsa:core", {"libalsa"}},
-            {"drm:core", {"libdrm"}},
-            {"x11:core", {"libX11"}},
-            {"xcb:core", {"libxcb"}},
-            {"xcb:dri3", {"libxcb"}},
-            {"cairo:core", {"libcairo"}},
-            {"pango:core", {"libpango"}},
-            {"pango:cairo", {"libpango"}},
-            {"pango:ft2", {"libpango"}},
-            {"xdg-utils:core", {"xdg-utils"}},
-            {"ca-certificates:core", {"ca-certificates"}}
-        }, true}},
-        {"gentoo", {{"emerge", "--oneshot"}, {
-            {"glibc:core", {"sys-libs/glibc"}},
-            {"libstdc++:core", {"sys-devel/gcc"}},
-            {"libgcc:core", {"sys-devel/gcc"}},
-            {"libatomic:core", {"sys-devel/gcc"}},
-            {"libxcrypt:compat", {"sys-libs/libxcrypt"}},
-            {"qt6:core", {"dev-qt/qtbase:6"}},
-            {"qt6:widgets", {"dev-qt/qtbase:6[gui,widgets]"}},
-            {"qt6:network", {"dev-qt/qtbase:6[network]"}},
-            {"qt6:svg", {"dev-qt/qtsvg:6"}},
-            {"gtk3:core", {"x11-libs/gtk+:3"}},
-            {"gtk4:core", {"gui-libs/gtk:4"}},
-            {"gdk-pixbuf:core", {"x11-libs/gdk-pixbuf"}},
-            {"glib:core", {"dev-libs/glib:2"}},
-            {"gio:cli", {"dev-libs/glib:2"}},
-            {"openssl:core", {"dev-libs/openssl"}},
-            {"curl:core", {"net-misc/curl"}},
-            {"sqlite:core", {"dev-db/sqlite:3"}},
-            {"zlib:core", {"sys-libs/zlib"}},
-            {"zstd:core", {"app-arch/zstd"}},
-            {"libpng:core", {"media-libs/libpng"}},
-            {"freetype:core", {"media-libs/freetype"}},
-            {"fontconfig:core", {"media-libs/fontconfig"}},
-            {"dbus:core", {"sys-apps/dbus"}},
-            {"alsa:core", {"media-libs/alsa-lib"}},
-            {"pulseaudio:core", {"media-libs/libpulse"}},
-            {"pipewire:core", {"media-video/pipewire"}},
-            {"vulkan:core", {"media-libs/vulkan-loader"}},
-            {"opengl:core", {"media-libs/libglvnd"}},
-            {"egl:core", {"media-libs/libglvnd"}},
-            {"gles:core", {"media-libs/libglvnd"}},
-            {"libnotify:core", {"x11-libs/libnotify"}},
-            {"nss:core", {"dev-libs/nss"}},
-            {"nspr:core", {"dev-libs/nspr"}},
-            {"xdg-utils:core", {"x11-misc/xdg-utils"}},
-            {"atspi:core", {"app-accessibility/at-spi2-core"}},
-            {"drm:core", {"x11-libs/libdrm"}},
-            {"xcb:core", {"x11-libs/libxcb"}},
-            {"xcb:dri3", {"x11-libs/libxcb"}},
-            {"x11:core", {"x11-libs/libX11"}},
-            {"libsm:core", {"x11-libs/libSM"}},
-            {"xcomposite:core", {"x11-libs/libXcomposite"}},
-            {"xdamage:core", {"x11-libs/libXdamage"}},
-            {"xext:core", {"x11-libs/libXext"}},
-            {"xfixes:core", {"x11-libs/libXfixes"}},
-            {"xrandr:core", {"x11-libs/libXrandr"}},
-            {"xkbcommon:core", {"x11-libs/libxkbcommon"}},
-            {"xtst:core", {"x11-libs/libXtst"}},
-            {"cairo:core", {"x11-libs/cairo"}},
-            {"cups:core", {"net-print/cups"}},
-            {"expat:core", {"dev-libs/expat"}},
-            {"pango:core", {"x11-libs/pango"}},
-            {"pango:cairo", {"x11-libs/pango"}},
-            {"pango:ft2", {"x11-libs/pango"}},
-            {"libsecret:core", {"app-crypt/libsecret"}},
-            {"uuid:core", {"sys-apps/util-linux"}},
-            {"ca-certificates:core", {"app-misc/ca-certificates"}}
-        }}},
-        {"nixos", {{"nix-build"}, {
-            {"atk:core", {"at-spi2-core"}},
-            {"egl:core", {"libglvnd"}}, {"gles:core", {"libglvnd"}},
-            {"ca-certificates:core", {"cacert"}}, {"xdg-user-dirs:core", {"xdg-user-dirs"}}
-        }}},
-    };
-    return backends;
-}
-
-Backend system_backend(std::string_view os_release = "/etc/os-release") {
-    const auto &backends = system_backends();
-    static const std::map<std::string, std::string> aliases = {
-        {"alt", "altlinux"},
-        {"ubuntu", "debian"}, {"linuxmint", "debian"}, {"pop", "debian"},
-        {"manjaro", "arch"}, {"endeavouros", "arch"}, {"cachyos", "arch"},
-        {"opensuse-tumbleweed", "opensuse"}, {"opensuse-leap", "opensuse"}, {"opensuse-slowroll", "opensuse"}
-    };
-    std::ifstream os{fs::path(os_release)};
-    if (!os && os_release == "/etc/os-release") os.open("/usr/lib/os-release");
-    if (!os) fail("не удалось прочитать os-release");
-    std::string id, similar, version, line;
-    while (std::getline(os, line)) {
-        const auto split = line.find('=');
-        if (split == std::string::npos) continue;
-        auto value = line.substr(split + 1);
-        if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front())
-            value = value.substr(1, value.size() - 2);
-        if (line.substr(0, split) == "ID") id = value;
-        if (line.substr(0, split) == "ID_LIKE") similar = value;
-        if (line.substr(0, split) == "VERSION_ID") version = value;
-    }
-    if (id == "opensuse-microos" || id == "opensuse-aeon" || id == "opensuse-kalpa" ||
-        id == "opensuse-leap-micro" || id == "leap-micro" || id == "aeon" || id == "kalpa")
-        fail("адаптер openSUSE требует систему с обычным zypper: " + id);
-    std::istringstream names(id + ' ' + similar);
-    std::string name;
-    while (names >> name) {
-        if (auto match = aliases.find(name); match != aliases.end()) name = match->second;
-        const auto match = backends.find(name);
-        if (match == backends.end()) continue;
-        auto backend = match->second;
-        const auto column = std::ranges::find(families, name) - families.begin();
-        const auto release = std::strtol(version.c_str(), nullptr, 10);
-        const bool debian_before_t64 = (id == "debian" && release > 0 && release < 13) ||
-            ((id == "ubuntu" || id == "pop") && release > 0 && release < 24) ||
-            (id == "linuxmint" && release > 0 && release < 22);
-        for (const auto &dependency : runtime_catalog) {
-            if (column == families.size() || !dependency.packages[column]) continue;
-            std::string package = dependency.packages[column];
-            if (name == "fedora" && release > 0 && release < 45 && package == "openssl3-libs")
-                package = "openssl-libs";
-            if (name == "debian" && debian_before_t64 && package.ends_with("t64"))
-                package.resize(package.size() - 3);
-            backend.packages.emplace(dependency.name, Strings{package});
-        }
-        if (name == "debian" && debian_before_t64) {
-            for (auto &package : backend.packages.at("atk:core"))
-                package.resize(package.size() - 3);
-        }
-        for (const std::string qt : {"qt5", "qt6"}) {
-            const auto widgets = backend.packages.find(qt + ":widgets");
-            if (widgets == backend.packages.end()) continue;
-            backend.packages.emplace(qt + ":lite", widgets->second);
-            auto base = widgets->second;
-            const auto append = [&](const char *part) {
-                const auto component = backend.packages.find(qt + part);
-                if (component == backend.packages.end()) return;
-                for (const auto &package : component->second)
-                    if (std::ranges::find(base, package) == base.end()) base.push_back(package);
-            };
-            append(":network");
-            backend.packages.emplace(qt + ":base", base);
-            append(":svg");
-            backend.packages.emplace(qt + ":meta", std::move(base));
-        }
-#ifndef __GLIBC__
-        if (name == "void" || name == "gentoo") {
-            backend.packages.erase("glibc:core");
-            backend.packages.erase("libxcrypt:compat");
-            backend.packages.erase("localsend:runtime");
-            backend.packages.emplace("musl:core", Strings{name == "gentoo" ? "sys-libs/musl" : "musl"});
-        }
-#endif
-        if (auto runtime = backend.packages.find("localsend:runtime"); runtime != backend.packages.end()) {
-            auto &packages = runtime->second;
-            for (const auto *part : {"glibc:core", "gtk3:core", "ayatana-appindicator:gtk3", "ayatana-ido:gtk3",
-                                     "egl:core", "gles:core", "xdg-user-dirs:core"}) {
-                for (const auto &package : backend.packages.at(part))
-                    if (std::ranges::find(packages, package) == packages.end()) packages.push_back(package);
-            }
-        }
-        return backend;
-    }
-    fail("неподдерживаемый дистрибутив: " + id);
-}
-
-std::string dependency_key(std::string key) {
-    std::ranges::transform(key, key.begin(), [](char c) { return g_ascii_tolower(c); });
-    return key;
-}
-
-const std::map<std::string, std::string> &dependency_aliases() {
-    static const auto aliases = [] {
-        std::map<std::string, std::string> result;
-        const auto add = [&](std::string_view alias, std::string_view target) {
-            auto key = dependency_key(std::string(alias));
-            if (key + ":core" != target) result.insert_or_assign(std::move(key), target);
-        };
-        const auto group = [&](std::string_view target, std::initializer_list<std::string_view> names) {
-            for (const auto name : names) add(name, target);
-        };
-        std::map<std::string, std::string_view> candidates;
-        for (const auto &entry : runtime_catalog) {
-            for (const auto *package : entry.packages) {
-                if (!package) continue;
-                auto key = dependency_key(package);
-                const auto [it, inserted] = candidates.try_emplace(std::move(key), entry.name);
-                if (!inserted && it->second != entry.name) it->second = {};
-            }
-        }
-        for (const auto &[alias, target] : candidates) {
-            if (!target.empty() && alias != "util-linux" && alias != "mesalib") add(alias, target);
-        }
-
-        group("glibc:core", {"libc6:core", "libc.so.6", "gnu-libc", "libm.so.6", "libdl.so.2",
-                            "libpthread.so.0", "librt.so.1", "libresolv.so.2", "ld-linux.so.2",
-                            "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1", "ld-linux-armhf.so.3",
-                            "ld-linux-riscv64-lp64d.so.1"});
-        group("musl:core", {"musl-libc", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1",
-                           "ld-musl-x86_64.so.1", "ld-musl-aarch64.so.1"});
-        group("libstdc++:core", {"libstdc++.so.6", "gcc-libs"});
-        group("libgcc:core", {"libgcc_s.so.1"});
-        group("libatomic:core", {"libatomic.so.1"});
-        group("libxcrypt:compat", {"libcrypt.so.1"});
-        group("qt5:base", {"qt5-base", "qt5.qtbase"});
-        group("qt6:base", {"qt6-base", "qt6.qtbase"});
-        group("qt5:core", {"libqt5core5", "libQt5Core.so.5"});
-        group("qt6:core", {"libqt6core6", "libQt6Core.so.6"});
-        group("qt5:widgets", {"libqt5widgets5", "libQt5Widgets.so.5"});
-        group("qt6:widgets", {"libQt6Widgets.so.6"});
-        group("qt5:network", {"qt5-qtbase", "libqt5network5", "libQt5Network.so.5"});
-        group("qt6:network", {"qt6-qtbase", "libQt6Network.so.6"});
-        group("qt5:svg", {"libQt5Svg.so.5"});
-        group("qt6:svg", {"libQt6Svg.so.6"});
-        group("qt5:desktop", {"pyqt5", "python3-qt5", "python3-pyqt5", "python-pyqt5"});
-        group("qt6:desktop", {"pyqt6", "python3-qt6", "python3-pyqt6", "python-pyqt6"});
-        group("gtk2:core", {"gtk-2", "gtk+2", "libgtk2.0-0", "libgtk-x11-2.0.so.0", "libgdk-x11-2.0.so.0"});
-        group("gtk3:core", {"gtk-3", "gtk+3", "libgtk-3", "libgtk-3.so.0", "libgdk-3.so.0"});
-        group("gtk4:core", {"gtk-4", "libgtk-4.so.1"});
-        group("gdk-pixbuf:core", {"libgdk-pixbuf2.0-0", "libgdk_pixbuf-2.0.so.0"});
-        group("glib:core", {"glib2", "libglib2.0-0", "libglib-2.0.so.0", "libgobject-2.0.so.0", "libgio-2.0.so.0"});
-        group("gio:cli", {"gio"});
-        group("openssl:core", {"openssl-libs", "libcrypto3", "libcrypto.so.3", "libssl.so.3"});
-        group("curl:core", {"libcurl.so.4"});
-        group("sqlite:core", {"libsqlite3.so.0"});
-        group("zlib:core", {"libz", "libz.so.1"});
-        group("zstd:core", {"libzstd.so.1"});
-        group("libpng:core", {"libpng16", "libpng16.so.16"});
-        group("freetype:core", {"libfreetype", "libfreetype.so.6"});
-        group("fontconfig:core", {"libfontconfig1", "libfontconfig.so.1"});
-        group("dbus:core", {"libdbus-1.so.3"});
-        group("alsa:core", {"libasound.so.2"});
-        group("pulseaudio:core", {"libpulse.so.0"});
-        group("pipewire:core", {"libpipewire-0.3-0", "libpipewire-0.3.so.0"});
-        group("vulkan:core", {"libvulkan.so.1"});
-        group("opengl:core", {"gl", "libGL.so.1", "libGLX.so.0"});
-        group("libnotify:core", {"libnotify.so.4"});
-        group("nss:core", {"libnss3.so", "libnssutil3.so", "libsmime3.so", "libssl3.so"});
-        group("atspi:core", {"libatspi2.0-0", "libatspi.so.0"});
-        group("drm:core", {"libdrm.so.2"});
-        group("gbm:core", {"libgbm.so.1"});
-        group("xcb:core", {"libxcb", "libxcb.so.1"});
-        group("xcb:dri3", {"libxcb-dri3.so.0"});
-        group("x11:core", {"libX11.so.6"});
-        group("libsm:core", {"libSM.so.6"});
-        group("xcomposite:core", {"libXcomposite.so.1"});
-        group("xdamage:core", {"libXdamage.so.1"});
-        group("xext:core", {"libXext.so.6"});
-        group("xfixes:core", {"libXfixes.so.3"});
-        group("xrandr:core", {"libXrandr.so.2"});
-        group("xkbcommon:core", {"libxkbcommon.so.0"});
-        group("atk:core", {"libatk-1.0.so.0", "libatk-bridge-2.0.so.0", "at-spi2-atk",
-                           "libatk1.0-0", "libatk1.0-0t64", "libatk-bridge2.0-0", "libatk-bridge2.0-0t64",
-                           "libatk-1_0-0", "libatk-bridge-2_0-0", "libatk-1.0", "libatk-bridge-2.0"});
-        group("cairo:core", {"libcairo.so.2"});
-        group("cups:core", {"libcups.so.2", "libcups2"});
-        group("expat:core", {"libexpat.so.1"});
-        group("nspr:core", {"libnspr4.so"});
-        group("pango:core", {"libpango-1.0.so.0", "libpango-1_0-0"});
-        group("pango:cairo", {"libpangocairo-1.0.so.0"});
-        group("pango:ft2", {"libpangoft2-1.0.so.0"});
-        group("udev:core", {"libudev.so.1"});
-        group("liberation-fonts:core", {"liberation-fonts-all", "fonts-liberation"});
-        group("wget:cli", {"wget", "wget2-wget"});
-        group("libsecret:core", {"libsecret-1.so.0"});
-        group("xtst:core", {"libXtst.so.6"});
-        group("uuid:core", {"libuuid.so.1"});
-        group("egl:core", {"libegl1", "libEGL.so.1", "libglvnd-egl"});
-        group("gles:core", {"libgles2", "libGLESv2-2", "libGLESv2.so.2", "libglvnd-gles"});
-        group("ca-certificates:core", {"cacert"});
-        group("ayatana-appindicator:gtk3", {"libayatana-appindicator", "libayatana-appindicator3-1",
-                                           "libayatana-appindicator-gtk3", "libayatana-appindicator3.so.1"});
-        group("ayatana-ido:gtk3", {"ayatana-ido", "libayatana-ido-gtk3", "libayatana-ido3-0.4-0",
-                                  "libayatana-ido3-0.4.so.0"});
-        group("xz:cli", {"xz", "xz-utils"});
-        group("sdl3:core", {"libsdl3-0", "libSDL3.so.0"});
-        group("sdl3:i686", {"sdl3.i686", "libsdl3-0:i386"});
-        group("glibc:i686", {"glibc.i686", "libc6:i386"});
-        group("libstdc++:i686", {"libstdc++.i686", "libstdc++6:i386", "libgcc.i686", "libgcc-s1:i386"});
-        group("udev:i686", {"systemd-libs.i686", "libudev1:i386"});
-        group("nss:i686", {"nss.i686", "libnss3:i386"});
-        group("x11:i686", {"libX11.i686", "libXext.i686", "libXinerama.i686", "libxcb.i686",
-                            "libx11-6:i386", "libxext6:i386", "libxinerama1:i386", "libxcb1:i386"});
-        group("xtst:i686", {"libXtst.i686", "libxtst6:i386"});
-        group("drm:i686", {"libdrm.i686", "libdrm2:i386"});
-        group("opengl:i686", {"libglvnd-glx.i686", "libgl1:i386"});
-        group("vulkan:i686", {"vulkan-loader.i686", "libvulkan1:i386"});
-        group("pulseaudio:i686", {"pulseaudio-libs.i686", "libpulse0:i386"});
-        group("pipewire:i686", {"pipewire-libs.i686", "libpipewire-0.3-0:i386", "libpipewire-0.3-0t64:i386"});
-        group("steam:devices", {"steam-devices"});
-        return result;
-    }();
-    return aliases;
-}
-
-std::string canonical_dependency(const std::string &name) {
-    auto key = dependency_key(name);
-    const auto &aliases = dependency_aliases();
-    if (const auto match = aliases.find(key); match != aliases.end()) return match->second;
-    if (key.find(':') == std::string::npos) return key + ":core";
-    return key;
-}
-
-std::map<std::string, std::string> dependency_catalog() {
-    auto catalog = dependency_aliases();
-    const auto add = [&](std::string_view name) {
-        catalog.try_emplace(std::string(name), name);
-        if (name.ends_with(":core")) catalog.try_emplace(std::string(name.substr(0, name.size() - 5)), name);
-    };
-    for (const auto &entry : runtime_catalog) add(entry.name);
-    for (const auto &[family, backend] : system_backends()) {
-        for (const auto &[name, packages] : backend.packages) add(name);
-    }
-    return catalog;
-}
-
 constexpr auto nix_ld = "/run/current-system/sw/share/nix-ld/lib/ld.so";
 constexpr auto nix_ld_libraries = "/run/current-system/sw/share/nix-ld/lib";
 
@@ -1106,7 +531,7 @@ void install_nix_dependencies(const Strings &packages, const fs::path &link) {
 struct DependencyPlan {
     Strings command, installed, missing, unchecked, errors;
     std::map<std::string, Strings> mappings;
-    Strings compatibility, pending_checks;
+    Strings compatibility, pending_checks, manual;
     bool chess = false;
     bool apt_rpm = false;
 
@@ -1332,10 +757,18 @@ void check_compatibility(const Dependency &dependency, const Strings &packages, 
     if (pending) plan.pending_checks.push_back(dependency.name);
 }
 
-DependencyPlan plan_dependencies(const Manifest &manifest, const fs::path &base) {
+DependencyPlan plan_dependencies(const Manifest &manifest, const fs::path &base, bool manual_deps = false) {
     DependencyPlan plan;
-    if (manifest.dependencies.empty()) return plan;
+    if (manifest.dependencies.empty() && !manual_deps) return plan;
     const auto backend = system_backend();
+    if (backend.command.empty()) {
+        for (const auto &dependency : manifest.dependencies)
+            plan.manual.push_back(dependency.name);
+        if (!manual_deps)
+            plan.errors.push_back("установи зависимости вручную и повтори с bnd install --manual-deps");
+        return plan;
+    }
+    if (manual_deps) fail("--manual-deps поддерживается только на Linux From Scratch");
     plan.command = backend.command;
     plan.apt_rpm = backend.apt_rpm;
     const auto manager = plan.query_manager();
@@ -1406,11 +839,17 @@ void print_packages(const char *label, const Strings &packages) {
     std::cout << '\n';
 }
 
-void preview_install(const Manifest &manifest, const fs::path &base) {
+void preview_install(const Manifest &manifest, const fs::path &base, bool manual_deps) {
     std::cout << manifest.name << ' ' << manifest.version << " (" << manifest.id << ")\n";
     if (fs::exists(fs::symlink_status(base / "bnd/apps" / manifest.id)))
         fail("пакет уже установлен; сначала удалите его");
-    const auto plan = plan_dependencies(manifest, base);
+    const auto plan = plan_dependencies(manifest, base, manual_deps);
+    if (!plan.manual.empty()) {
+        print_packages("Зависимости для ручной проверки", plan.manual);
+        if (!plan.errors.empty()) fail(plan.errors.front());
+        std::cout << "BND не проверял установку, версии или ABI этих зависимостей.\n";
+        return;
+    }
     if (plan.command.empty()) {
         std::cout << "В манифесте нет зависимостей.\n";
         return;
@@ -1452,9 +891,10 @@ Strings graphical_install_command(const Strings &command) {
     else if (manager == "xbps-install") args.push_back("-y");
     return args;
 }
-bool install_dependencies(const Manifest &manifest, const fs::path &base, bool gui) {
-    auto plan = plan_dependencies(manifest, base);
+bool install_dependencies(const Manifest &manifest, const fs::path &base, bool gui, bool manual_deps) {
+    auto plan = plan_dependencies(manifest, base, manual_deps);
     if (!plan.errors.empty()) fail(plan.errors.front());
+    print_packages("Зависимости для ручной проверки", plan.manual);
     if (plan.command.empty()) return false;
     const auto &manager = plan.command.front();
     if (manager == "nix-build") {
@@ -1541,7 +981,7 @@ void write_launcher(const fs::path &base, const fs::path &destination,
     fs::rename(temporary, launcher);
 }
 
-void install_bundle(const fs::path &base, Bundle &bundle, const Manifest &manifest, bool gui) {
+void install_bundle(const fs::path &base, Bundle &bundle, const Manifest &manifest, bool gui, bool manual_deps) {
     const auto apps = base / "bnd/apps";
     const auto destination = apps / manifest.id;
     if (fs::exists(fs::symlink_status(destination))) fail("пакет уже установлен; сначала удалите его");
@@ -1560,7 +1000,7 @@ void install_bundle(const fs::path &base, Bundle &bundle, const Manifest &manife
     bool moved = false;
     try {
         if (fs::is_symlink(nix_link)) fs::remove(nix_link);
-        const bool nix_runtime = install_dependencies(manifest, base, gui);
+        const bool nix_runtime = install_dependencies(manifest, base, gui, manual_deps);
         fs::rename(payload, destination);
         moved = true;
         write_launcher(base, destination, base / "applications" / ("bnd-" + manifest.id + ".desktop"), manifest, nix_runtime);
@@ -1641,12 +1081,12 @@ std::optional<Manifest> installed_manifest(const fs::path &app) {
 }
 void help() {
     std::cout << "Использование:\n"
-                 "  bnd build [--checksum] [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd\n"
+                 "  bnd build [--auto-deps] [--checksum] [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd\n"
                  "  bnd inspect ПАКЕТ.bnd\n"
                  "  bnd checksum ПАКЕТ.bnd\n"
                  "  bnd verify ПАКЕТ.bnd [SHA256]\n"
                  "  bnd deps [ИМЯ | --aliases | --catalog]\n"
-                 "  bnd install [--dry-run | --gui] [--sha256 SHA256] ПАКЕТ.bnd\n"
+                 "  bnd install [--dry-run | --gui] [--manual-deps] [--sha256 SHA256] ПАКЕТ.bnd\n"
                  "  bnd run ID\n"
                  "  bnd remove ID\n"
                  "  bnd list\n"
@@ -1672,6 +1112,10 @@ void run(const Strings &args) {
             return;
         }
         const auto backend = system_backend();
+        if (backend.command.empty()) {
+            std::cout << "Linux From Scratch: установи зависимости вручную. Имена: bnd deps --catalog.\n";
+            return;
+        }
         const auto print = [](const std::string &name, const Strings &packages) {
             std::cout << name << ':';
             for (const auto &package : packages) std::cout << ' ' << package;
@@ -1707,14 +1151,15 @@ void run(const Strings &args) {
         return;
     }
     if (action == "build") {
-        const std::string usage = "использование: bnd build [--checksum] [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd";
+        const std::string usage = "использование: bnd build [--auto-deps] [--checksum] [--compression xz|zstd|gzip] КАТАЛОГ ПАКЕТ.bnd";
         std::string_view compression = "xz";
-        bool write_checksum = false;
+        bool write_checksum = false, auto_deps = false;
         size_t first = 1;
         while (first < args.size() && args[first].starts_with('-')) {
             const auto &option = args[first++];
             if (option == "--") break;
             if (option == "--checksum") write_checksum = true;
+            else if (option == "--auto-deps") auto_deps = true;
             else if (option == "--compression" && first < args.size()) compression = args[first++];
             else fail(usage);
         }
@@ -1732,8 +1177,25 @@ void run(const Strings &args) {
         const auto output = fs::absolute(args[first + 1]);
         const TempDirectory stage(output.parent_path());
         const auto temporary = stage.path / "package.bnd";
+        auto manifest_dir = source;
+        if (auto_deps) {
+            manifest_dir = stage.path;
+            const auto executable = fs::read_symlink("/proc/self/exe");
+            const auto installed_converter = executable.parent_path() / "bnd-convert";
+            const auto source_converter = executable.parent_path() / "tools/bnd-convert";
+            Strings scanner = {"bnd-convert"};
+            if (access(installed_converter.c_str(), X_OK) == 0)
+                scanner = {installed_converter.string()};
+            else if (fs::is_regular_file(source_converter))
+                scanner = {"python3", source_converter.string()};
+            scanner.insert(scanner.end(), {"--scan-deps", source.string(),
+                (manifest_dir / "manifest.json").string(), executable.string()});
+            checked_command(scanner);
+            parse_manifest(read_manifest_file(manifest_dir / "manifest.json"));
+        }
         checked_command({"tar", "--format=pax", "--use-compress-program", compressor,
-                         "-cf", temporary.string(), "-C", source.string(), "--", "manifest.json", "files"});
+                         "-cf", temporary.string(), "-C", manifest_dir.string(), "manifest.json",
+                         "-C", source.string(), "files"});
         const Fd publish_lock(output.parent_path(), O_RDONLY | O_DIRECTORY);
         while (flock(publish_lock.get(), LOCK_EX) != 0)
             if (errno != EINTR) system_fail("блокировка каталога сборки");
@@ -1835,12 +1297,13 @@ void run(const Strings &args) {
     if (action != "install") fail("неизвестная команда: " + action);
     std::string archive, expected_id, expected_version;
     std::optional<std::string> expected_digest;
-    bool gui = false, dry_run = false, options = true;
+    bool gui = false, dry_run = false, manual_deps = false, options = true;
     for (size_t i = 1; i < args.size(); ++i) {
         const auto &arg = args[i];
         if (options && arg == "--") options = false;
         else if (options && arg == "--gui") gui = true;
         else if (options && arg == "--dry-run") dry_run = true;
+        else if (options && arg == "--manual-deps") manual_deps = true;
         else if (options && arg == "--sha256") {
             if (++i == args.size()) fail("пропущено значение для --sha256");
             expected_digest = normalize_checksum(args[i]);
@@ -1856,6 +1319,7 @@ void run(const Strings &args) {
     }
     if (archive.empty()) fail("укажи архив .bnd");
     if (gui && dry_run) fail("используй только один из флагов --gui и --dry-run");
+    if (gui && manual_deps) fail("--manual-deps доступен только при установке из терминала");
     if (!expected_digest) expected_digest = checksum_sidecar(archive);
     Bundle bundle(archive, expected_digest);
     const auto manifest = bundle.manifest();
@@ -1863,13 +1327,13 @@ void run(const Strings &args) {
         (!expected_version.empty() && manifest.version != expected_version))
         fail("пакет изменился после открытия карточки");
     if (dry_run) {
-        preview_install(manifest, base);
+        preview_install(manifest, base, manual_deps);
         return;
     }
     fs::create_directories(locks);
     const Fd lock(locks / (manifest.id + ".lock"), O_CREAT | O_RDWR | O_NOFOLLOW);
     if (flock(lock.get(), LOCK_EX | LOCK_NB) != 0) system_fail("пакет занят");
-    install_bundle(base, bundle, manifest, gui);
+    install_bundle(base, bundle, manifest, gui, manual_deps);
 }
 
 int main(int argc, char **argv) {

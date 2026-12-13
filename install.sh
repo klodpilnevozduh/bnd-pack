@@ -57,7 +57,8 @@ done
     fail "файл плагина не найден: $discover_plugin"
 
 CDPATH='' cd -- "$(dirname -- "$0")"
-[ -f Makefile ] && [ -f src/bnd.cpp ] && [ -f tools/bnd-convert ] ||
+[ -f Makefile ] && [ -f src/bnd.cpp ] && [ -f src/dependencies.hpp ] &&
+    [ -f src/dependencies.cpp ] && [ -f src/dependency_aliases.cpp ] && [ -f tools/bnd-convert ] ||
     fail 'запусти скрипт из распакованного архива с исходниками BND'
 
 ID= ID_LIKE= VERSION_ID=
@@ -65,6 +66,8 @@ if [ -r /etc/os-release ]; then
     . /etc/os-release
 elif [ -r /usr/lib/os-release ]; then
     . /usr/lib/os-release
+elif [ -f /etc/lfs-release ]; then
+    ID=lfs
 else
     fail 'не удалось прочитать os-release'
 fi
@@ -78,7 +81,8 @@ esac
 family=
 for name in "$ID" $ID_LIKE; do
     case "$name" in
-        fedora|debian|arch|void|opensuse|alpine|solus|nixos) family=$name ;;
+        fedora|debian|arch|void|opensuse|alpine|solus|nixos|altlinux|gentoo|lfs) family=$name ;;
+        alt) family=altlinux ;;
         ubuntu|linuxmint|pop) family=debian ;;
         manjaro|endeavouros|cachyos) family=arch ;;
         opensuse-leap|opensuse-tumbleweed|opensuse-slowroll) family=opensuse ;;
@@ -145,9 +149,22 @@ if [ "$skip_deps" = false ]; then
         alpine)
             install_packages apk add build-base pkgconf json-glib-dev libarchive-dev \
                 tar gzip xz zstd python3 ;;
+        altlinux)
+            install_packages apt-get update
+            install_packages apt-get install gcc-c++ make pkg-config libjson-glib-devel \
+                libarchive-devel binutils tar gzip xz zstd python3 ;;
+        gentoo)
+            install_packages emerge --oneshot virtual/pkgconfig dev-libs/json-glib \
+                'app-arch/libarchive[lzma,zstd]' app-arch/zstd ;;
         solus)
             install_packages eopkg install -c system.devel
             install_packages eopkg install json-glib-devel libarchive-devel tar gzip xz zstd ;;
+        lfs)
+            command -v "$compiler" >/dev/null 2>&1 || fail 'на LFS нужен компилятор C++20'
+            command -v make >/dev/null 2>&1 || fail 'на LFS нужен GNU Make'
+            command -v pkg-config >/dev/null 2>&1 || fail 'на LFS нужен pkgconf'
+            pkg-config --exists --print-errors json-glib-1.0 libarchive ||
+                fail 'установи JSON-GLib и libarchive вручную по BLFS' ;;
     esac
 fi
 

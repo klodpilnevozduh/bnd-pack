@@ -239,19 +239,22 @@ def declared_dependencies(suffix, requirements, catalog):
 
 
 def elf_dependencies(payload, entry, catalog):
+    payload = payload.resolve()
     provided, needed, interpreters = set(), set(), set()
     provided_paths, needed_paths, scanned = set(), set(), set()
     for path in payload.rglob("*"):
         if not path.is_file():
             continue
-        with path.open("rb") as file:
+        binary = path.resolve()
+        if not binary.is_relative_to(payload):
+            continue
+        with binary.open("rb") as file:
             header = file.read(20)
         if len(header) != 20 or not header.startswith(b"\x7fELF"):
             continue
         abi = header[4:6] + header[18:20]  # ELF class, byte order and machine
         provided.add((abi, path.name))
         provided_paths.add((abi, path.relative_to(payload)))
-        binary = path.resolve()
         if binary in scanned:
             continue
         scanned.add(binary)
@@ -290,15 +293,56 @@ def elf_dependencies(payload, entry, catalog):
     return found, unknown
 
 
-def infer_dependencies(suffix, requirements, payload, entry):
-    catalog = dict(line.split(" -> ", 1) for line in capture("bnd", "deps", "--catalog").splitlines())
-    if requirements:
-        found, unknown = declared_dependencies(suffix, requirements, catalog)
-    else:
-        found, unknown = elf_dependencies(payload, entry, catalog)
+def dependency_catalog(executable="bnd"):
+    return dict(line.split(" -> ", 1) for line in capture(executable, "deps", "--catalog").splitlines())
+
+
+def report_unknown_dependencies(unknown):
     if unknown:
         print("Зависимости без соответствия в BND:\n  " + "\n  ".join(dict.fromkeys(unknown)), file=sys.stderr)
+
+
+def infer_dependencies(suffix, requirements, payload, entry):
+    catalog = dependency_catalog()
+    if requirements:
+        found, unknown = declared_dependencies(suffix, requirements, catalog)
+        # A distro's qt6-base package can cover many modules. Use ELF evidence
+        # to narrow this mapping when the payload actually names modules.
+        if "qt6:base" in found and shutil.which("readelf"):
+            try:
+                linked, _ = elf_dependencies(payload, entry, catalog)
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"Не удалось уточнить зависимость qt6-base по ELF: {error}", file=sys.stderr)
+                linked = []
+            qt_modules = [name for name in linked if name in {
+                "qt6:core", "qt6:gui", "qt6:widgets", "qt6:network", "qt6:dbus",
+            }]
+            if qt_modules:
+                found = [module for name in found
+                         for module in (qt_modules if name == "qt6:base" else (name,))]
+    else:
+        found, unknown = elf_dependencies(payload, entry, catalog)
+    report_unknown_dependencies(unknown)
     return list(dict.fromkeys(found))
+
+
+def scan_manifest_dependencies(source, output, bnd):
+    source = source.resolve(strict=True)
+    payload = source / "files"
+    if payload.is_symlink() or not payload.is_dir():
+        fail("files должен быть обычным каталогом для --auto-deps")
+    manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    catalog = dependency_catalog(bnd)
+    found, unknown = elf_dependencies(payload, package_path(manifest["entry"]), catalog)
+    report_unknown_dependencies(unknown)
+
+    existing = manifest["dependencies"]
+    names = set()
+    for item in existing:
+        key = (item if isinstance(item, str) else item["name"]).lower()
+        names.add(catalog.get(key, key if ":" in key else key + ":core"))
+    existing.extend(name for name in dict.fromkeys(found) if name not in names)
+    output.write_text(json.dumps(manifest, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def find_entry(payload, command, archive_roots=()):
@@ -365,6 +409,15 @@ def prepare_steam(payload):
 
 
 def main():
+    if sys.argv[1:2] == ["--scan-deps"]:
+        parser = argparse.ArgumentParser(description="Анализирует ELF для bnd build --auto-deps")
+        parser.add_argument("source", type=Path)
+        parser.add_argument("output", type=Path)
+        parser.add_argument("bnd")
+        args = parser.parse_args(sys.argv[2:])
+        scan_manifest_dependencies(args.source, args.output, args.bnd)
+        return
+
     parser = argparse.ArgumentParser(description="Конвертирует приложения из DEB, RPM и TAR.XZ в BND")
     parser.add_argument("input", type=Path)
     parser.add_argument("output", nargs="?", type=Path)
